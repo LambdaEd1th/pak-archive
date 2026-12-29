@@ -29,7 +29,7 @@ impl<R: Read + Seek> WireCursor<'_, R> {
         Ok(offset)
     }
 }
-fn read_alignment<R: Read + Seek>(
+pub(super) fn read_alignment<R: Read + Seek>(
     cursor: &mut WireCursor<'_, R>,
     validation: ValidationMode,
     alignment: u16,

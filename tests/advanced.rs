@@ -309,3 +309,33 @@ fn reader_snapshots_share_metadata_with_independent_positions() {
     assert_eq!(reader.read_entry(1).unwrap(), b"beta");
     assert_eq!(other.read_entry(0).unwrap(), b"alpha alpha alpha");
 }
+
+#[test]
+fn batch_delete_validates_all_original_positions_then_keeps_directory_order() {
+    let mut archive = PakArchive::new(
+        EncodeOptions::default(),
+        (0..10)
+            .map(|i| PakEntry::new(if i % 2 == 0 { "even" } else { "odd" }, [i]))
+            .collect(),
+    )
+    .unwrap();
+    assert_eq!(archive.find_entry("even"), Some(0));
+    let original = archive.clone();
+    assert_eq!(archive.remove_entries([]).unwrap(), 0);
+    assert!(archive.remove_entries([1, 2, usize::MAX, 8]).is_err());
+    assert_eq!(archive, original);
+    assert_eq!(archive.remove_entries([0, 4, 1, 4, 9, 2]).unwrap(), 5);
+    assert_eq!(
+        archive
+            .entries()
+            .iter()
+            .map(|entry| entry.data()[0])
+            .collect::<Vec<_>>(),
+        [3, 5, 6, 7, 8]
+    );
+    assert_eq!(archive.find_entry("even"), Some(2));
+    assert_eq!(original.find_entry("even"), Some(0));
+    assert_eq!(archive.remove_entries([4, 3, 2, 1, 0]).unwrap(), 5);
+    assert!(archive.is_empty());
+    assert_eq!(archive.find_entry("even"), None);
+}

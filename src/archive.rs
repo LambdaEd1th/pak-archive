@@ -172,13 +172,13 @@ impl PakArchive {
         Ok(archive)
     }
 
-    pub(crate) fn decoded(
-        options: EncodeOptions,
-        source: PakSourceInfo,
-        entries: Vec<PakEntry>,
-    ) -> Result<Self> {
+    pub(crate) fn decoded(source: PakSourceInfo, entries: Vec<PakEntry>) -> Result<Self> {
         let archive = Self {
-            options,
+            options: EncodeOptions {
+                format: source.format,
+                path_separator: source.path_separator,
+                ..EncodeOptions::default()
+            },
             source: Some(source),
             entries,
             path_index: PathIndex::default(),
@@ -289,6 +289,34 @@ impl PakArchive {
         let entry = self.entries.remove(index);
         self.invalidate_index();
         Ok(entry)
+    }
+
+    /// Remove original directory positions in one pass and return the number
+    /// removed. Duplicates are ignored. An invalid position leaves the archive
+    /// and its lookup table unchanged.
+    pub fn remove_entries(&mut self, indices: impl Into<Vec<usize>>) -> Result<usize> {
+        let mut indices = indices.into();
+        let Some(&max) = indices.iter().max() else {
+            return Ok(0);
+        };
+        if max >= self.entries.len() {
+            return Err(PakError::InvalidEntryIndex {
+                index: max,
+                entries: self.entries.len(),
+            });
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        let removed = indices.len();
+        let mut next = indices.into_iter().peekable();
+        let mut position = 0;
+        self.entries.retain(|_| {
+            let keep = next.next_if_eq(&position).is_none();
+            position += 1;
+            keep
+        });
+        self.invalidate_index();
+        Ok(removed)
     }
 
     pub fn rename_entry(&mut self, index: usize, path: impl Into<PakPath>) -> Result<()> {

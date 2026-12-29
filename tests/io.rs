@@ -96,3 +96,39 @@ fn zlib_directory_is_patched_in_one_pass_relative_to_the_output_base() {
     assert_eq!(reader.read_entry(2).unwrap(), [2; 16]);
     assert!(meter.seeks < 48, "seeks: {}", meter.seeks);
 }
+
+#[test]
+fn whole_xctd_reads_each_physical_group_once_and_matches_the_index() {
+    let mut seed = 17u32;
+    let original = PakArchive::new(
+        EncodeOptions {
+            format: PakFormat::Xbox360Xctd,
+            compression_level: pak_archive::CompressionLevel::Fast,
+            ..Default::default()
+        },
+        (0..64)
+            .map(|i| {
+                let bytes = (0..8192)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        (seed >> 24) as u8
+                    })
+                    .collect::<Vec<_>>();
+                PakEntry::new(if i % 2 == 0 { "image.ptx" } else { "sound" }, bytes)
+            })
+            .collect(),
+    )
+    .unwrap();
+    let bytes = pak_archive::to_bytes(&original).unwrap();
+    let length = bytes.len();
+    assert!(length > 3 * 128 * 1024);
+    let mut meter = Meter {
+        data: Cursor::new(bytes),
+        ..Default::default()
+    };
+    let decoded = pak_archive::from_seekable_reader(&mut meter).unwrap();
+    // The initial four-byte format probe precedes the complete header.
+    assert_eq!(meter.bytes_read, length + 4);
+    let indexed = PakReader::new(&mut meter).unwrap().into_archive().unwrap();
+    assert_eq!(decoded, indexed);
+}

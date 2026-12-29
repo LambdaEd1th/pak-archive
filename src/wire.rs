@@ -64,10 +64,10 @@ impl<'a, R: Read + Seek> WireCursor<'a, R> {
         Ok(output)
     }
 
-    pub(crate) fn read_exact(&mut self, output: &mut [u8], context: &'static str) -> Result<()> {
+    fn checked_end(&self, length: u64, context: &'static str) -> Result<u64> {
         let position = self.position();
         let end = position
-            .checked_add(output.len() as u64)
+            .checked_add(length)
             .ok_or(PakError::IntegerOverflow { context })?;
         if end > self.archive_len {
             return Err(PakError::invalid(
@@ -75,13 +75,34 @@ impl<'a, R: Read + Seek> WireCursor<'a, R> {
                 position,
                 format!(
                     "need {} bytes but only {} remain",
-                    output.len(),
+                    length,
                     self.archive_len - position
                 ),
             ));
         }
+        Ok(end)
+    }
+
+    pub(crate) fn read_payload(&mut self, length: u64) -> Result<Vec<u8>> {
+        self.checked_end(length, "entry payload")?;
+        let allocation_error = || PakError::AllocationFailed {
+            context: "entry output",
+            requested: length,
+        };
+        let size = usize::try_from(length).map_err(|_| allocation_error())?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(size)
+            .map_err(|_| allocation_error())?;
+        bytes.resize(size, 0);
+        self.read_exact(&mut bytes, "entry payload")?;
+        Ok(bytes)
+    }
+
+    pub(crate) fn read_exact(&mut self, output: &mut [u8], context: &'static str) -> Result<()> {
+        let end = self.checked_end(output.len() as u64, context)?;
         if self.pending_seek {
-            self.reader.seek(SeekFrom::Start(position))?;
+            self.reader.seek(SeekFrom::Start(self.position))?;
             self.pending_seek = false;
         }
         self.reader.read_exact(output)?;

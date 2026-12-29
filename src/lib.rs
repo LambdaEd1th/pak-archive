@@ -62,7 +62,7 @@ pub fn from_bytes_with_limits(bytes: &[u8], limits: DecodeLimits) -> Result<PakA
 
 /// Decode one complete byte slice with full caller-provided options.
 pub fn from_bytes_with_options(bytes: &[u8], options: DecodeOptions) -> Result<PakArchive> {
-    PakReader::with_options(Cursor::new(bytes), options)?.into_archive()
+    from_seekable_reader_with_options(Cursor::new(bytes), options)
 }
 
 /// Read and decode one complete PAK with default resource limits.
@@ -117,5 +117,5 @@ pub fn from_seekable_reader_with_options(
     reader: impl Read + Seek,
     options: DecodeOptions,
 ) -> Result<PakArchive> {
-    PakReader::with_options(reader, options)?.into_archive()
+    reader::read_owned(reader, options)
 }

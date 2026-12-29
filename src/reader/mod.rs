@@ -11,10 +11,7 @@ use crate::error::{PakError, Result};
 use crate::flat::{self, StoredReader};
 use crate::wire::{PAK_MAGIC, PC_MAGIC};
 use crate::xctd::{self, XctdReader};
-use crate::{
-    CompressionLevel, DecodeOptions, EncodeOptions, PakCompression, PakFormat, PakFormatHint,
-    PakSourceInfo,
-};
+use crate::{DecodeOptions, PakCompression, PakFormat, PakFormatHint, PakSourceInfo};
 use crate::{PakArchive, PakEntry, PakEntryInfo, PakIndex};
 use entry::EntryReaderBackend;
 pub use entry::PakEntryReader;
@@ -23,6 +20,77 @@ pub use range::PakRange;
 enum ReaderBackend<R> {
     Flat(PakRange<R>),
     Xctd(Box<XctdReader<R>>),
+}
+
+struct Source<R> {
+    backend: ReaderBackend<R>,
+    raw_magic: u32,
+    archive_len: u64,
+    options: DecodeOptions,
+}
+
+impl<R: Read + Seek> Source<R> {
+    fn open(mut reader: R, options: DecodeOptions) -> Result<Self> {
+        let archive_len = reader.seek(SeekFrom::End(0))?;
+        crate::limits::enforce_limit(
+            "archive bytes",
+            archive_len,
+            options.limits.max_archive_bytes,
+        )?;
+        reader.seek(SeekFrom::Start(0))?;
+        let raw_magic = read_magic(&mut reader)?;
+        reader.seek(SeekFrom::Start(0))?;
+
+        let magic = raw_magic.to_le_bytes();
+        let backend = match options.format_hint {
+            PakFormatHint::Auto | PakFormatHint::Exact(PakFormat::Xbox360Xctd)
+                if magic == xctd::MAGIC =>
+            {
+                ReaderBackend::Xctd(Box::new(XctdReader::new(reader, archive_len, options)?))
+            }
+            PakFormatHint::Auto | PakFormatHint::Exact(PakFormat::Flat { .. })
+                if matches!(raw_magic, PAK_MAGIC | PC_MAGIC) =>
+            {
+                ReaderBackend::Flat(PakRange::at_start(reader, 0, archive_len))
+            }
+            _ => return Err(PakError::InvalidMagic { found: magic }),
+        };
+        Ok(Self {
+            backend,
+            raw_magic,
+            archive_len,
+            options,
+        })
+    }
+
+    fn indexed(mut self) -> Result<PakReader<R>> {
+        let index = match &mut self.backend {
+            ReaderBackend::Xctd(wrapped) => {
+                let len = wrapped.len();
+                let mut index = flat::index_xctd(wrapped, len, self.options)?;
+                index.source.format = PakFormat::Xbox360Xctd;
+                index.source.xctd = Some(wrapped.metadata());
+                index
+            }
+            ReaderBackend::Flat(reader) => {
+                flat::index(reader, self.archive_len, self.raw_magic, self.options)?
+            }
+        };
+        Ok(PakReader {
+            backend: self.backend,
+            index: PakIndex::new(self.archive_len, index, self.options),
+        })
+    }
+}
+
+/// Complete XCTD reads can consume the directory, alignment and payloads in
+/// stream order. Only the indexed API needs to visit the alignment twice.
+pub(crate) fn read_owned<R: Read + Seek>(reader: R, options: DecodeOptions) -> Result<PakArchive> {
+    let mut source = Source::open(reader, options)?;
+    if let ReaderBackend::Xctd(wrapped) = &mut source.backend {
+        return flat::read_xctd(wrapped, options);
+    }
+    source.indexed()?.into_archive()
 }
 
 /// A directory plus an independent file position and decoder state.
@@ -36,42 +104,8 @@ impl<R: Read + Seek> PakReader<R> {
         Self::with_options(reader, DecodeOptions::default())
     }
 
-    pub fn with_options(mut reader: R, options: DecodeOptions) -> Result<Self> {
-        let archive_len = reader.seek(SeekFrom::End(0))?;
-        crate::limits::enforce_limit(
-            "archive bytes",
-            archive_len,
-            options.limits.max_archive_bytes,
-        )?;
-        reader.seek(SeekFrom::Start(0))?;
-        let raw_magic = read_magic(&mut reader)?;
-        reader.seek(SeekFrom::Start(0))?;
-
-        let magic = raw_magic.to_le_bytes();
-        let (backend, index) = match options.format_hint {
-            PakFormatHint::Auto | PakFormatHint::Exact(PakFormat::Xbox360Xctd)
-                if magic == xctd::MAGIC =>
-            {
-                let mut wrapped = Box::new(XctdReader::new(reader, archive_len, options)?);
-                let len = wrapped.len();
-                let mut index = flat::index_xctd(&mut wrapped, len, options)?;
-                index.source.format = PakFormat::Xbox360Xctd;
-                index.source.xctd = Some(wrapped.metadata());
-                (ReaderBackend::Xctd(wrapped), index)
-            }
-            PakFormatHint::Auto | PakFormatHint::Exact(PakFormat::Flat { .. })
-                if matches!(raw_magic, PAK_MAGIC | PC_MAGIC) =>
-            {
-                let mut reader = PakRange::at_start(reader, 0, archive_len);
-                let index = flat::index(&mut reader, archive_len, raw_magic, options)?;
-                (ReaderBackend::Flat(reader), index)
-            }
-            _ => return Err(PakError::InvalidMagic { found: magic }),
-        };
-        Ok(Self {
-            backend,
-            index: PakIndex::new(archive_len, index, options),
-        })
+    pub fn with_options(reader: R, options: DecodeOptions) -> Result<Self> {
+        Source::open(reader, options)?.indexed()
     }
 
     pub fn source_info(&self) -> PakSourceInfo {
@@ -195,15 +229,7 @@ impl<R: Read + Seek> PakReader<R> {
                 data,
             ));
         }
-        PakArchive::decoded(
-            EncodeOptions {
-                format: self.index.source_info().format,
-                path_separator: self.index.source_info().path_separator,
-                compression_level: CompressionLevel::Default,
-            },
-            self.index.source_info(),
-            entries,
-        )
+        PakArchive::decoded(self.index.source_info(), entries)
     }
 
     pub fn into_archive(mut self) -> Result<PakArchive> {
