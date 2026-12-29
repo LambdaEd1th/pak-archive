@@ -10,6 +10,7 @@ pub struct PakRange<R> {
     base: u64,
     length: u64,
     position: u64,
+    positioned: bool,
 }
 
 impl<R: Read + Seek> PakRange<R> {
@@ -26,12 +27,38 @@ impl<R: Read + Seek> PakRange<R> {
             ));
         }
         inner.seek(SeekFrom::Start(base))?;
-        Ok(Self {
+        Ok(Self::at_start(inner, base, length))
+    }
+
+    /// The caller has already validated the length and positioned the source at base.
+    pub(super) fn at_start(inner: R, base: u64, length: u64) -> Self {
+        Self {
             inner,
             base,
             length,
             position: 0,
-        })
+            positioned: true,
+        }
+    }
+
+    fn move_to(&mut self, position: u64) -> io::Result<()> {
+        if self.positioned && position == self.position {
+            return Ok(());
+        }
+        // A failed seek may have moved the underlying stream. Retry absolutely
+        // before trusting the cached position for another read.
+        let delta = i128::from(position) - i128::from(self.position);
+        let relative = self.positioned.then(|| i64::try_from(delta).ok()).flatten();
+        self.positioned = false;
+        match relative {
+            Some(delta) => self.inner.seek_relative(delta)?,
+            None => {
+                self.inner.seek(SeekFrom::Start(self.base + position))?;
+            }
+        }
+        self.position = position;
+        self.positioned = true;
+        Ok(())
     }
 
     pub fn into_inner(self) -> R {
@@ -58,9 +85,10 @@ impl<R: Read + Seek> Read for PakRange<R> {
         }
         let available = usize::try_from(self.length - self.position).unwrap_or(usize::MAX);
         let maximum = available.min(buffer.len());
-        self.inner
-            .seek(SeekFrom::Start(self.base + self.position))?;
+        self.move_to(self.position)?;
+        self.positioned = false;
         let read = self.inner.read(&mut buffer[..maximum])?;
+        self.positioned = true;
         self.position += read as u64;
         Ok(read)
     }
@@ -79,9 +107,7 @@ impl<R: Read + Seek> Seek for PakRange<R> {
                 "seek is outside the bounded PAK source range",
             ));
         }
-        self.position = requested as u64;
-        self.inner
-            .seek(SeekFrom::Start(self.base + self.position))?;
+        self.move_to(requested as u64)?;
         Ok(self.position)
     }
 }

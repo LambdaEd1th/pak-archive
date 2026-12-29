@@ -5,7 +5,8 @@ mod encode;
 mod plan;
 mod progress;
 
-use std::io::{Cursor, Read, Seek, Write};
+use std::borrow::Cow;
+use std::io::{BufWriter, Cursor, Read, Seek, Write};
 use std::ops::ControlFlow;
 
 use crate::archive::validate_entry_path;
@@ -24,31 +25,36 @@ pub use progress::{WritePhase, WriteProgress, WriteReport, WriteWarning};
 /// One entry whose payload is supplied by a reader rather than an owned
 /// archive buffer.
 pub struct PakWriteEntry<'a> {
-    path: PakPath,
+    path: Cow<'a, PakPath>,
     timestamp: PakTimestamp,
     ps3_compression: Option<PakCompression>,
     original_size: u64,
-    source: Box<dyn Read + 'a>,
+    source: EntrySource<'a>,
+}
+
+enum EntrySource<'a> {
+    Bytes(&'a [u8]),
+    Stream(Box<dyn Read + 'a>),
 }
 
 impl<'a> PakWriteEntry<'a> {
     pub fn new(path: impl Into<PakPath>, original_size: u64, source: impl Read + 'a) -> Self {
         Self {
-            path: path.into(),
+            path: Cow::Owned(path.into()),
             timestamp: PakTimestamp::None,
             ps3_compression: None,
             original_size,
-            source: Box::new(source),
+            source: EntrySource::Stream(Box::new(source)),
         }
     }
 
     pub fn from_entry(entry: &'a PakEntry) -> Self {
         Self {
-            path: entry.path().clone(),
+            path: Cow::Borrowed(entry.path()),
             timestamp: entry.timestamp(),
             ps3_compression: entry.ps3_compression(),
             original_size: entry.data().len() as u64,
-            source: Box::new(Cursor::new(entry.data())),
+            source: EntrySource::Bytes(entry.data()),
         }
     }
 
@@ -152,6 +158,8 @@ impl<'a> PakWriter<'a> {
         let mut plan = WritePlan::new(&self)?;
         let mut progress = Progress::start(observer, self.entries.len(), plan.input_size)?;
         let start = writer.stream_position()?;
+        let mut output = BufWriter::with_capacity(64 * 1024, writer);
+        let writer = &mut output;
         match self.options.format {
             PakFormat::Xbox360Xctd => {
                 let mut wrapped = XctdWriter::new(
@@ -164,7 +172,7 @@ impl<'a> PakWriter<'a> {
             }
             PakFormat::Flat { .. } => {
                 let length = encode::write_flat(&mut self, &mut plan, writer, &mut progress)?;
-                encode::patch_sizes(writer, start, length, &plan, self.options.format)?;
+                encode::patch_sizes(writer, start, length, &plan, &self)?;
                 writer.flush()?;
             }
         }
@@ -180,6 +188,7 @@ impl<'a> PakWriter<'a> {
         })
     }
 }
+
 /// Encode into a newly allocated byte vector.
 pub fn to_bytes(archive: &PakArchive) -> Result<Vec<u8>> {
     Ok(to_bytes_with_report(archive)?.0)

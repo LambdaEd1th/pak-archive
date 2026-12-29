@@ -11,6 +11,8 @@ pub(crate) const PC_MAGIC: u32 = PAK_MAGIC ^ u32::from_le_bytes([PC_XOR_KEY; 4])
 pub(crate) struct WireCursor<'a, R> {
     reader: &'a mut R,
     archive_len: u64,
+    position: u64,
+    pending_seek: bool,
     xor_key: Option<u8>,
 }
 
@@ -19,16 +21,18 @@ impl<'a, R: Read + Seek> WireCursor<'a, R> {
         Self {
             reader,
             archive_len,
+            position: 0,
+            pending_seek: true,
             xor_key,
         }
     }
 
-    pub(crate) fn position(&mut self) -> Result<u64> {
-        Ok(self.reader.stream_position()?)
+    pub(crate) const fn position(&self) -> u64 {
+        self.position
     }
 
-    pub(crate) fn check_end(&mut self) -> Result<()> {
-        let end = self.position()?;
+    pub(crate) fn check_end(&self) -> Result<()> {
+        let end = self.position();
         if end != self.archive_len {
             return Err(PakError::invalid(
                 "PAK payload",
@@ -47,7 +51,10 @@ impl<'a, R: Read + Seek> WireCursor<'a, R> {
                 format!("offset {position} exceeds archive length"),
             ));
         }
-        self.reader.seek(SeekFrom::Start(position))?;
+        // Coalesce successive payload skips. A raw directory needs no physical
+        // seek per file, and a buffered source can keep its current read-ahead.
+        self.pending_seek |= self.position != position;
+        self.position = position;
         Ok(())
     }
 
@@ -58,7 +65,7 @@ impl<'a, R: Read + Seek> WireCursor<'a, R> {
     }
 
     pub(crate) fn read_exact(&mut self, output: &mut [u8], context: &'static str) -> Result<()> {
-        let position = self.position()?;
+        let position = self.position();
         let end = position
             .checked_add(output.len() as u64)
             .ok_or(PakError::IntegerOverflow { context })?;
@@ -73,7 +80,12 @@ impl<'a, R: Read + Seek> WireCursor<'a, R> {
                 ),
             ));
         }
+        if self.pending_seek {
+            self.reader.seek(SeekFrom::Start(position))?;
+            self.pending_seek = false;
+        }
         self.reader.read_exact(output)?;
+        self.position = end;
         if let Some(key) = self.xor_key {
             for byte in output {
                 *byte ^= key;
@@ -118,6 +130,7 @@ impl<'a, R: Read + Seek> WireCursor<'a, R> {
 /// Count logical bytes without requiring the inner stream to support seeking.
 pub(crate) struct WireWriter<'a, W> {
     writer: &'a mut W,
+    transformed: [u8; 8192],
     position: u64,
     xor_key: Option<u8>,
 }
@@ -126,6 +139,7 @@ impl<'a, W: Write> WireWriter<'a, W> {
     pub(crate) fn new(writer: &'a mut W, xor_key: Option<u8>) -> Self {
         Self {
             writer,
+            transformed: [0; 8192],
             position: 0,
             xor_key,
         }
@@ -154,7 +168,7 @@ impl<'a, W: Write> WireWriter<'a, W> {
 impl<W: Write> Write for WireWriter<'_, W> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         let written = if let Some(key) = self.xor_key {
-            let mut transformed = [0u8; 8192];
+            let transformed = &mut self.transformed;
             let len = bytes.len().min(transformed.len());
             for (out, byte) in transformed[..len].iter_mut().zip(bytes) {
                 *out = byte ^ key;

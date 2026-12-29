@@ -271,3 +271,41 @@ fn atomic_cancellation_after_writing_payload_does_not_replace_the_destination() 
     std::fs::remove_file(path).unwrap();
     std::fs::remove_dir(dir).unwrap();
 }
+
+#[test]
+fn archive_clones_share_unchanged_payloads_and_detach_paths() {
+    let original = flat_archive();
+    let mut edited = original.clone();
+    for (left, right) in original.entries().iter().zip(edited.entries()) {
+        assert!(std::ptr::eq(left.data(), right.data()));
+    }
+    edited.rename_entry(0, "renamed").unwrap();
+    assert_eq!(original.find_entry("a.bin"), Some(0));
+    assert_eq!(edited.find_entry("a.bin"), None);
+    assert_eq!(edited.find_entry("renamed"), Some(0));
+    edited.set_entry_data(0, b"new").unwrap();
+    assert_eq!(original.entries()[0].data(), b"alpha alpha alpha");
+    assert_eq!(edited.entries()[0].data(), b"new");
+    assert!(std::ptr::eq(
+        original.entries()[1].data(),
+        edited.entries()[1].data()
+    ));
+    assert_eq!(edited.replace_entry_data(1, b"changed").unwrap(), b"beta");
+    assert_eq!(original.entries()[1].clone().into_data(), b"beta");
+    assert!(edited.set_entry_data(99, b"missing").is_err());
+}
+
+#[test]
+fn reader_snapshots_share_metadata_with_independent_positions() {
+    let bytes = to_bytes(&flat_archive()).unwrap();
+    let mut reader = PakReader::new(Cursor::new(&bytes)).unwrap();
+    let snapshot = reader.index_snapshot();
+    let mut other = snapshot.attach(Cursor::new(&bytes)).unwrap();
+    assert!(std::ptr::eq(
+        reader.entry_info(0).unwrap(),
+        other.entry_info(0).unwrap()
+    ));
+    assert_eq!(other.find_entry("a.bin"), Some(0));
+    assert_eq!(reader.read_entry(1).unwrap(), b"beta");
+    assert_eq!(other.read_entry(0).unwrap(), b"alpha alpha alpha");
+}

@@ -16,7 +16,7 @@ impl<R: Read + Seek> WireCursor<'_, R> {
         if let Some(alignment) = alignment {
             read_alignment(self, validation, alignment)?;
         }
-        let offset = self.position()?;
+        let offset = self.position();
         if compression == PakCompression::Zlib {
             validate_zlib_header_at(self, offset, stored)?;
         }
@@ -34,7 +34,7 @@ fn read_alignment<R: Read + Seek>(
     validation: ValidationMode,
     alignment: u16,
 ) -> Result<()> {
-    let prefix_offset = cursor.position()?;
+    let prefix_offset = cursor.position();
     let padding = cursor.u16("payload alignment length")? as usize;
     if validation == ValidationMode::Strict && !(1..=usize::from(alignment)).contains(&padding) {
         return Err(PakError::invalid(
@@ -51,7 +51,7 @@ fn read_alignment<R: Read + Seek>(
             "padding contains non-zero bytes",
         ));
     }
-    let position = cursor.position()?;
+    let position = cursor.position();
     // Older Xbox writers also gave PTX entries ordinary 8-byte alignment.
     let boundary = if padding <= 8 || validation == ValidationMode::Permissive {
         8

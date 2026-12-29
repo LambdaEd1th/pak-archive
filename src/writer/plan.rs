@@ -12,7 +12,6 @@ pub(super) struct WritePlan {
 pub(super) struct PlannedEntry {
     pub method: PakCompression,
     pub alignment: Option<u16>,
-    pub size_offset: u64,
     pub stored: u32,
 }
 
@@ -39,7 +38,6 @@ impl WritePlan {
             entries.push(PlannedEntry {
                 method,
                 alignment: profile.alignment(method, entry.path.as_bytes()),
-                size_offset: 0,
                 stored: if method == PakCompression::None {
                     entry.original_size as u32
                 } else {

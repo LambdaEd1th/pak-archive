@@ -1,7 +1,7 @@
 //! Owned archive, entry metadata, and validated editing operations.
 
 use crate::index::PathIndex;
-use std::sync::OnceLock;
+use std::sync::Arc;
 
 use crate::error::{PakError, Result};
 use crate::path::PakPath;
@@ -63,8 +63,8 @@ impl PakEntryInfo {
 pub struct PakEntry {
     path: PakPath,
     timestamp: PakTimestamp,
-    #[cfg_attr(feature = "serde", serde(with = "serde_bytes"))]
-    data: Vec<u8>,
+    #[cfg_attr(feature = "serde", serde(with = "shared_bytes"))]
+    data: Arc<Vec<u8>>,
     #[cfg_attr(feature = "serde", serde(default))]
     ps3_compression: Option<PakCompression>,
 }
@@ -74,7 +74,7 @@ impl PakEntry {
         Self {
             path: path.into(),
             timestamp: PakTimestamp::None,
-            data: data.into(),
+            data: Arc::new(data.into()),
             ps3_compression: None,
         }
     }
@@ -109,40 +109,30 @@ impl PakEntry {
     }
 
     pub fn into_data(self) -> Vec<u8> {
-        self.data
+        Arc::unwrap_or_clone(self.data)
     }
 
     pub(crate) fn decoded(info: PakEntryInfo, format: PakFormat, data: Vec<u8>) -> Self {
         Self {
             path: info.path,
             timestamp: info.timestamp,
-            data,
+            data: Arc::new(data),
             ps3_compression: format.ps3_default().map(|_| info.flat_compression),
         }
     }
 }
 
-/// Complete, editable PAK archive.
+/// Complete, editable PAK archive. Clones share immutable payloads and the
+/// path lookup table. Replacing one file leaves existing snapshots intact.
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PakArchive {
     options: EncodeOptions,
     /// Original wire properties. This remains provenance after edits.
     source: Option<PakSourceInfo>,
     entries: Vec<PakEntry>,
     #[cfg_attr(feature = "serde", serde(skip, default))]
-    path_index: OnceLock<Option<PathIndex>>,
-}
-
-impl Clone for PakArchive {
-    fn clone(&self) -> Self {
-        Self {
-            options: self.options,
-            source: self.source,
-            entries: self.entries.clone(),
-            path_index: OnceLock::new(),
-        }
-    }
+    path_index: PathIndex,
 }
 
 impl PartialEq for PakArchive {
@@ -167,7 +157,7 @@ impl PakArchive {
             options,
             source: None,
             entries: Vec::new(),
-            path_index: OnceLock::new(),
+            path_index: PathIndex::default(),
         }
     }
 
@@ -176,7 +166,7 @@ impl PakArchive {
             options,
             source: None,
             entries,
-            path_index: OnceLock::new(),
+            path_index: PathIndex::default(),
         };
         archive.validate()?;
         Ok(archive)
@@ -191,7 +181,7 @@ impl PakArchive {
             options,
             source: Some(source),
             entries,
-            path_index: OnceLock::new(),
+            path_index: PathIndex::default(),
         };
         archive.validate()?;
         Ok(archive)
@@ -262,19 +252,8 @@ impl PakArchive {
         &'a self,
         path: &'a [u8],
     ) -> impl Iterator<Item = (usize, &'a PakEntry)> + 'a {
-        // Lookup remains available without an auxiliary index under memory pressure.
-        let index = self
-            .path_index
-            .get_or_init(|| PathIndex::build(self.entries.iter().map(PakEntry::path)).ok());
-        let fallback = if index.is_none() {
-            self.entries.len()
-        } else {
-            0
-        };
-        index
-            .iter()
-            .flat_map(move |idx| idx.candidates(path))
-            .chain(0..fallback)
+        self.path_index
+            .candidates(path, self.entries.iter().map(PakEntry::path))
             .filter(move |index| self.entries[*index].path.as_bytes() == path)
             .map(|index| (index, &self.entries[index]))
     }
@@ -330,12 +309,21 @@ impl PakArchive {
         index: usize,
         data: impl Into<Vec<u8>>,
     ) -> Result<Vec<u8>> {
+        self.swap_entry_data(index, data).map(Arc::unwrap_or_clone)
+    }
+
+    /// Replace a file without copying the old bytes when a snapshot shares them.
+    pub fn set_entry_data(&mut self, index: usize, data: impl Into<Vec<u8>>) -> Result<()> {
+        self.swap_entry_data(index, data).map(drop)
+    }
+
+    fn swap_entry_data(&mut self, index: usize, data: impl Into<Vec<u8>>) -> Result<Arc<Vec<u8>>> {
         let entries = self.entries.len();
         let entry = self
             .entries
             .get_mut(index)
             .ok_or(PakError::InvalidEntryIndex { index, entries })?;
-        Ok(std::mem::replace(&mut entry.data, data.into()))
+        Ok(std::mem::replace(&mut entry.data, Arc::new(data.into())))
     }
 
     pub fn set_entry_timestamp(&mut self, index: usize, timestamp: PakTimestamp) -> Result<()> {
@@ -367,7 +355,7 @@ impl PakArchive {
     }
 
     fn invalidate_index(&mut self) {
-        self.path_index = OnceLock::new();
+        self.path_index.clear();
     }
 }
 
@@ -379,4 +367,21 @@ pub(crate) fn validate_entry_path(index: usize, path: &PakPath) -> Result<()> {
         });
     }
     Ok(())
+}
+
+// Keep the binary payload representation independent of the in-process sharing.
+#[cfg(feature = "serde")]
+mod shared_bytes {
+    use serde::{Deserializer, Serializer};
+    use std::sync::Arc;
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serde_bytes::serialize(bytes, serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Arc<Vec<u8>>, D::Error> {
+        serde_bytes::deserialize(deserializer).map(Arc::new)
+    }
 }

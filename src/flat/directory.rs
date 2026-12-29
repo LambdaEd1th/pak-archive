@@ -77,7 +77,7 @@ pub(super) fn scan<R: Read + Seek, T>(
     }
     enforce_limit(
         "directory bytes",
-        cursor.position()?,
+        cursor.position(),
         limits.max_directory_bytes,
     )?;
     Ok(entries)
@@ -85,7 +85,7 @@ pub(super) fn scan<R: Read + Seek, T>(
 
 impl<R: Read + Seek> WireCursor<'_, R> {
     fn next_entry(&mut self, profile: FlatProfile) -> Result<bool> {
-        let offset = self.position()?;
+        let offset = self.position();
         let marker = self.u8("directory marker")?;
         match marker {
             // Console readers test the sign bit only. Writers emit 00 and 80.

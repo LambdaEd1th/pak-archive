@@ -21,7 +21,7 @@ pub use entry::PakEntryReader;
 pub use range::PakRange;
 
 enum ReaderBackend<R> {
-    Flat(R),
+    Flat(PakRange<R>),
     Xctd(Box<XctdReader<R>>),
 }
 
@@ -62,6 +62,7 @@ impl<R: Read + Seek> PakReader<R> {
             PakFormatHint::Auto | PakFormatHint::Exact(PakFormat::Flat { .. })
                 if matches!(raw_magic, PAK_MAGIC | PC_MAGIC) =>
             {
+                let mut reader = PakRange::at_start(reader, 0, archive_len);
                 let index = flat::index(&mut reader, archive_len, raw_magic, options)?;
                 (ReaderBackend::Flat(reader), index)
             }
@@ -69,7 +70,7 @@ impl<R: Read + Seek> PakReader<R> {
         };
         Ok(Self {
             backend,
-            index: PakIndex::new(archive_len, index, options)?,
+            index: PakIndex::new(archive_len, index, options),
         })
     }
 
@@ -211,7 +212,7 @@ impl<R: Read + Seek> PakReader<R> {
 
     pub fn into_inner(self) -> R {
         match self.backend {
-            ReaderBackend::Flat(reader) => reader,
+            ReaderBackend::Flat(reader) => reader.into_inner(),
             ReaderBackend::Xctd(reader) => reader.into_inner(),
         }
     }
@@ -247,7 +248,7 @@ impl PakIndex {
                         found: raw_magic.to_le_bytes(),
                     });
                 }
-                ReaderBackend::Flat(reader)
+                ReaderBackend::Flat(PakRange::at_start(reader, 0, length))
             }
         };
         Ok(PakReader {

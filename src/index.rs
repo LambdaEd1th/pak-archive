@@ -1,9 +1,10 @@
 //! Detached read-only directory and byte-exact lookup shared with editable archives.
 
 use crate::flat::{FlatEntry, FlatIndex};
-use crate::{DecodeOptions, PakEntryInfo, PakError, PakPath, PakSourceInfo, Result};
+use crate::{DecodeOptions, PakEntryInfo, PakPath, PakSourceInfo};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::{Arc, OnceLock};
 
 /// Detached directory index that can be attached to independent handles of
 /// the same archive for concurrent entry reads without reparsing metadata.
@@ -11,22 +12,22 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 pub struct PakIndex {
     pub(crate) archive_len: u64,
     source: PakSourceInfo,
-    pub(crate) entries: Vec<FlatEntry>,
+    pub(crate) entries: Arc<Vec<FlatEntry>>,
     path_index: PathIndex,
     pub(crate) options: DecodeOptions,
 }
 
 impl PakIndex {
-    pub(crate) fn new(archive_len: u64, index: FlatIndex, options: DecodeOptions) -> Result<Self> {
-        let path_index = PathIndex::build(index.entries.iter().map(|e| &e.info.path))?;
-        Ok(Self {
+    pub(crate) fn new(archive_len: u64, index: FlatIndex, options: DecodeOptions) -> Self {
+        Self {
             archive_len,
             source: index.source,
-            entries: index.entries,
-            path_index,
+            entries: Arc::new(index.entries),
+            path_index: PathIndex::default(),
             options,
-        })
+        }
     }
+
     pub const fn source_info(&self) -> PakSourceInfo {
         self.source
     }
@@ -48,36 +49,66 @@ impl PakIndex {
         path: &'a [u8],
     ) -> impl Iterator<Item = (usize, &'a PakEntryInfo)> + 'a {
         self.path_index
-            .candidates(path)
+            .candidates(path, self.entries.iter().map(|e| &e.info.path))
             .filter(move |index| self.entries[*index].info.path.as_bytes() == path)
             .map(|index| (index, &self.entries[index].info))
     }
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct PathIndex(HashMap<u64, Vec<usize>>);
+/// Snapshots share even a not-yet-built lookup. Editing detaches it before
+/// the next lookup, including when a different clone initializes it first.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct PathIndex(Arc<OnceLock<Option<Lookup>>>);
 
 impl PathIndex {
-    pub(crate) fn build<'a>(paths: impl ExactSizeIterator<Item = &'a PakPath>) -> Result<Self> {
-        let mut index = HashMap::new();
-        index
-            .try_reserve(paths.len())
-            .map_err(|_| PakError::allocation::<(u64, Vec<usize>)>("path index", paths.len()))?;
-        for (i, path) in paths.enumerate() {
-            let indices = index
-                .entry(path_hash(path.as_bytes()))
-                .or_insert_with(Vec::new);
-            indices.try_reserve(1).map_err(|_| {
-                PakError::allocation::<usize>("duplicate path index", indices.len() + 1)
-            })?;
-            indices.push(i);
+    pub(crate) fn clear(&mut self) {
+        if let Some(cell) = Arc::get_mut(&mut self.0) {
+            cell.take();
+        } else {
+            *self = Self::default();
         }
-        Ok(Self(index))
     }
 
-    // A hash narrows the candidates. Callers still compare the original path bytes.
-    pub(crate) fn candidates(&self, path: &[u8]) -> impl Iterator<Item = usize> + '_ {
-        self.0.get(&path_hash(path)).into_iter().flatten().copied()
+    // A hash only narrows the candidates. Callers compare original path bytes.
+    pub(crate) fn candidates<'a>(
+        &self,
+        path: &[u8],
+        paths: impl ExactSizeIterator<Item = &'a PakPath> + DoubleEndedIterator,
+    ) -> impl Iterator<Item = usize> + '_ {
+        let count = paths.len();
+        let lookup = self.0.get_or_init(|| Lookup::build(paths)).as_ref();
+        let first = lookup.and_then(|table| table.first.get(&path_hash(path)).copied());
+        let matches = std::iter::successors(first, move |&i| {
+            let next = lookup?.next[i];
+            (next != usize::MAX).then_some(next)
+        });
+        // Allocation failure affects lookup speed, never lookup results.
+        matches.chain(0..if lookup.is_none() { count } else { 0 })
+    }
+}
+
+#[derive(Debug)]
+struct Lookup {
+    first: HashMap<u64, usize>,
+    next: Vec<usize>,
+}
+
+impl Lookup {
+    fn build<'a>(
+        paths: impl ExactSizeIterator<Item = &'a PakPath> + DoubleEndedIterator,
+    ) -> Option<Self> {
+        let mut first = HashMap::new();
+        first.try_reserve(paths.len()).ok()?;
+        let mut next = Vec::new();
+        next.try_reserve_exact(paths.len()).ok()?;
+        next.resize(paths.len(), usize::MAX);
+        // Reverse insertion keeps duplicates in directory order without a Vec per path.
+        for (i, path) in paths.enumerate().rev() {
+            if let Some(previous) = first.insert(path_hash(path.as_bytes()), i) {
+                next[i] = previous;
+            }
+        }
+        Some(Self { first, next })
     }
 }
 

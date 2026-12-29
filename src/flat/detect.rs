@@ -17,6 +17,16 @@ pub(crate) fn index<R: Read + Seek>(
     options: DecodeOptions,
 ) -> Result<FlatIndex> {
     let candidates = candidates(raw_magic, options)?;
+    if let [candidate] = candidates.as_slice() {
+        return parse_candidate(reader, archive_len, *candidate, options).map_err(|error| {
+            PakError::NoMatchingFormat {
+                attempts: vec![FormatAttempt {
+                    candidate: candidate.source(),
+                    reason: error.to_string(),
+                }],
+            }
+        });
+    }
     let mut successes: Vec<(Candidate, usize)> = Vec::new();
     let mut failures = Vec::new();
     for candidate in candidates {

@@ -1,5 +1,6 @@
 //! Stream one bounded entry and validate its end.
 
+use super::PakRange;
 use crate::flat::StoredReader;
 use crate::xctd::XctdReader;
 use crate::{PakError, Result};
@@ -7,9 +8,9 @@ use flate2::read::ZlibDecoder;
 use std::io::{self, Read, Seek};
 
 pub(super) enum EntryReaderBackend<'a, R: Read + Seek> {
-    Stored(StoredReader<'a, R>),
+    Stored(StoredReader<'a, PakRange<R>>),
     Xctd(StoredReader<'a, XctdReader<R>>),
-    Zlib(ZlibDecoder<StoredReader<'a, R>>),
+    Zlib(ZlibDecoder<StoredReader<'a, PakRange<R>>>),
 }
 
 /// Streaming reader returned by [`crate::PakReader::open_entry`].

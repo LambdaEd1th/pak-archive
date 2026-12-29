@@ -83,7 +83,7 @@ impl<F: FnMut(&WriteProgress<'_>) -> ControlFlow<()>> Progress<F> {
             phase,
             entry_index: entry.map(|(i, _)| i),
             entries_total: self.entries,
-            path: entry.map(|(_, e)| &e.path),
+            path: entry.map(|(_, e)| e.path()),
             entry_bytes: bytes,
             entry_total: entry.map_or(0, |(_, e)| e.original_size),
             total_input_bytes: self.completed + bytes,
