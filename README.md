@@ -16,6 +16,7 @@ pak-archive = { git = "https://github.com/LambdaEd1th/pak-archive" }
 - PC flat archives XOR-obfuscated byte-for-byte with `0xF7`;
 - canonical unobfuscated PopCap/Twinning flat archives;
 - Xbox 360 flat archives with length-prefixed eight-byte payload alignment;
+- PS3 Plants vs. Zombies archives with raw and zlib files in the same PAK;
 - TV ZIP containers through the default `tv` feature;
 - uncompressed and zlib-compressed flat payloads;
 - Twinning's canonical `stored_size`, `original_size`, `time` directory order;
@@ -119,7 +120,7 @@ let report = to_seekable_writer(archive, &mut output)?;
 
 ## Detection and compatibility
 
-PAK version 0 does not store a compression flag. Automatic mode validates the
+PAK version 0 has no archive-wide compression flag. Automatic mode validates the
 directory, predicted payload boundaries, zlib headers, and platform alignment.
 Applications that already know the profile should provide an exact hint:
 
@@ -142,6 +143,48 @@ Use `CompatibilityMode::CanonicalOnly` to reject historical reversed-size
 archives. Compatible decoding records the observed layout through
 `PakArchive::source_info()`; every flat writer still emits canonical Twinning
 order and reports that normalization in `WriteReport::warnings`.
+
+## PS3 Plants vs. Zombies
+
+PS3 uses the same little-endian header and payload alignment as Xbox 360.
+Each directory entry contains the stored size followed by the decoded size
+or zero for a raw file. The reader counts raw files at their full length
+when applying limits. Only the high bit ends the PS3 directory. The writer
+normalizes the flags to `00` and the terminator to `80`.
+Inspect `PakEntryInfo::flat_compression()` on an index
+or `PakArchive::entry_flat_compression(index)` before saving.
+
+```rust
+use pak_archive::{EncodeOptions, PakArchive, PakCompression, PakEntry, PakFormat, to_bytes};
+
+let mut archive = PakArchive::new(
+    EncodeOptions {
+        format: PakFormat::ps3(PakCompression::Zlib),
+        ..Default::default()
+    },
+    vec![
+        PakEntry::new("data\\level.xml", b"<level/>"),
+        PakEntry::new("sounds\\clip.bin", [1, 2, 3]).with_ps3_compression(PakCompression::None),
+    ],
+)?;
+archive.replace_entry_data(1, [4, 5, 6])?;
+let bytes = to_bytes(&archive)?;
+# Ok::<(), pak_archive::PakError>(())
+```
+
+Renaming or replacing a decoded PS3 file keeps its storage method. Use
+`set_entry_ps3_compression(index, Some(method))` to change it or pass `None`
+to inherit the archive default. `PakWriteEntry` also supports
+`with_ps3_compression`. Empty PS3 files always use raw storage.
+
+Auto detection uses a raw default for all-raw PS3 archives and zlib for
+mixed archives. Fully compressed PS3 files have the same layout as Xbox
+360 zlib, so auto detection keeps the Xbox result. An encoded empty Xbox
+stream is also indistinguishable from those same bytes stored raw on PS3.
+For known PS3 input, use
+`PakFormatHint::Exact(PakFormat::ps3(PakCompression::Zlib))` to select PS3
+semantics even in these cases. The hint sets the default for new files
+without changing the storage method of any existing file.
 
 ## Editing, ranges, and TV metadata
 

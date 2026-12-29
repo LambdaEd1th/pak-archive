@@ -30,7 +30,6 @@ enum EntryLocation {
     Flat {
         payload_offset: u64,
         profile: FlatProfile,
-        compression: PakCompression,
     },
     #[cfg(feature = "tv")]
     Tv { zip_index: usize },
@@ -108,17 +107,14 @@ impl<R: Read + Seek> PakReader<R> {
         }
 
         let index = flat::index(&mut reader, archive_len, raw_magic, options)?;
-        let (profile, compression) = match index.source.format {
-            PakFormat::Flat {
-                profile,
-                compression,
-            } => (profile, compression),
+        let profile = match index.source.format {
+            PakFormat::Flat { profile, .. } => profile,
             PakFormat::TvZip { .. } => unreachable!("flat index returned ZIP format"),
         };
         let entries: Vec<IndexedEntry> = index
             .entries
             .into_iter()
-            .map(|entry| flat_indexed_entry(entry, profile, compression))
+            .map(|entry| flat_indexed_entry(entry, profile))
             .collect();
         let path_index = build_path_index(&entries)?;
         Ok(Self {
@@ -200,12 +196,11 @@ impl<R: Read + Seek> PakReader<R> {
                 EntryLocation::Flat {
                     payload_offset,
                     profile,
-                    compression,
                 },
             ) => {
                 let stored =
                     StoredReader::new(reader, payload_offset, stored_size, flat::xor_key(profile))?;
-                match compression {
+                match entry.info.flat_compression.expect("flat entry") {
                     PakCompression::None => EntryReaderBackend::Stored(stored),
                     PakCompression::Zlib => EntryReaderBackend::Zlib(ZlibDecoder::new(stored)),
                 }
@@ -275,13 +270,7 @@ impl<R: Read + Seek> PakReader<R> {
         for index in 0..self.entries.len() {
             let info = self.entries[index].info.clone();
             let data = self.read_entry(index)?;
-            entries.push(PakEntry::decoded(
-                info.path,
-                info.kind,
-                info.timestamp,
-                info.zip,
-                data,
-            ));
+            entries.push(PakEntry::decoded(info, self.source.format, data));
         }
         PakArchive::decoded(
             EncodeOptions {
@@ -409,6 +398,7 @@ impl<R: Read + Seek> PakReader<R> {
                     stored_size: file.compressed_size(),
                     original_size: file.size(),
                     zip: Some(zip_metadata),
+                    flat_compression: None,
                 },
                 location: EntryLocation::Tv { zip_index },
             });
@@ -685,17 +675,12 @@ fn parse_zip_extra_fields(raw: Option<&[u8]>, entry: usize) -> Result<Vec<ZipExt
     Ok(fields)
 }
 
-fn flat_indexed_entry(
-    entry: FlatEntry,
-    profile: FlatProfile,
-    compression: PakCompression,
-) -> IndexedEntry {
+fn flat_indexed_entry(entry: FlatEntry, profile: FlatProfile) -> IndexedEntry {
     IndexedEntry {
         info: entry.info,
         location: EntryLocation::Flat {
             payload_offset: entry.payload_offset,
             profile,
-            compression,
         },
     }
 }

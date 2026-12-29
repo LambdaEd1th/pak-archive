@@ -65,6 +65,7 @@ pub struct PakWriteEntry<'a> {
     kind: PakEntryKind,
     timestamp: PakTimestamp,
     zip: Option<ZipEntryMetadata>,
+    ps3_compression: Option<PakCompression>,
     original_size: u64,
     source: Box<dyn Read + 'a>,
 }
@@ -76,6 +77,7 @@ impl<'a> PakWriteEntry<'a> {
             kind: PakEntryKind::File,
             timestamp: PakTimestamp::None,
             zip: None,
+            ps3_compression: None,
             original_size,
             source: Box::new(source),
         }
@@ -93,6 +95,7 @@ impl<'a> PakWriteEntry<'a> {
             kind: PakEntryKind::Directory,
             timestamp: PakTimestamp::None,
             zip: Some(ZipEntryMetadata::new(ZipCompression::Stored)),
+            ps3_compression: None,
             original_size: 0,
             source: Box::new(Cursor::new(&[])),
         }
@@ -107,6 +110,7 @@ impl<'a> PakWriteEntry<'a> {
             kind: PakEntryKind::Symlink,
             timestamp: PakTimestamp::None,
             zip: Some(metadata),
+            ps3_compression: None,
             original_size: target.len() as u64,
             source: Box::new(Cursor::new(target)),
         }
@@ -118,6 +122,7 @@ impl<'a> PakWriteEntry<'a> {
             kind: entry.kind(),
             timestamp: entry.timestamp(),
             zip: entry.zip_metadata().cloned(),
+            ps3_compression: entry.ps3_compression(),
             original_size: entry.data().len() as u64,
             source: Box::new(Cursor::new(entry.data())),
         }
@@ -125,6 +130,12 @@ impl<'a> PakWriteEntry<'a> {
 
     pub fn with_popcap_time(mut self, time: u64) -> Self {
         self.timestamp = PakTimestamp::PopCap(time);
+        self
+    }
+
+    /// Choose a per-file storage method for PS3 output.
+    pub fn with_ps3_compression(mut self, compression: PakCompression) -> Self {
+        self.ps3_compression = Some(compression);
         self
     }
 
@@ -378,6 +389,12 @@ where
     }
 }
 
+struct FlatSizePatch {
+    offset: u64,
+    method: PakCompression,
+    stored: u32,
+}
+
 fn write_flat<W, F>(
     archive: &mut PakWriter<'_>,
     writer: &mut W,
@@ -390,7 +407,7 @@ where
 {
     let PakFormat::Flat {
         profile,
-        compression,
+        compression: default_compression,
     } = archive.options.format
     else {
         unreachable!("flat writer called for ZIP format")
@@ -415,14 +432,16 @@ where
         output.write_all(&[0, path.len() as u8])?;
         output.write_all(&path)?;
         let size_offset = output.logical_position()?;
-        let original_size = entry.original_size as u32;
-        output.write_u32(if compression == PakCompression::None {
-            original_size
-        } else {
-            0
-        })?;
-        if compression == PakCompression::Zlib {
-            output.write_u32(original_size)?;
+        let method = profile.entry_compression(
+            default_compression,
+            entry.ps3_compression,
+            entry.original_size,
+        );
+        output.write_u32(0)?; // Patched after streaming the payload.
+        if method == PakCompression::Zlib {
+            output.write_u32(entry.original_size as u32)?;
+        } else if profile == FlatProfile::Ps3 {
+            output.write_u32(0)?;
         }
         let timestamp = match entry.timestamp {
             PakTimestamp::PopCap(value) => value,
@@ -430,19 +449,27 @@ where
             PakTimestamp::ZipMsDos { .. } => unreachable!("metadata was validated"),
         };
         output.write_u64(timestamp)?;
-        size_patches.push(size_offset);
+        size_patches.push(FlatSizePatch {
+            offset: size_offset,
+            method,
+            stored: 0,
+        });
     }
     output.write_all(&[0x80])?;
 
-    let mut stored_sizes = Vec::with_capacity(archive.entries.len());
     let mut total_input_bytes = 0_u64;
     let entries_total = archive.entries.len();
-    for (index, entry) in archive.entries.iter_mut().enumerate() {
-        if profile == FlatProfile::Xbox360 {
-            write_xbox_alignment(&mut output)?;
+    for (index, (entry, patch)) in archive
+        .entries
+        .iter_mut()
+        .zip(&mut size_patches)
+        .enumerate()
+    {
+        if profile.aligned() {
+            write_alignment(&mut output)?;
         }
         let payload_start = output.logical_position()?;
-        match compression {
+        match patch.method {
             PakCompression::None => {
                 copy_entry_source(
                     index,
@@ -475,19 +502,17 @@ where
             .ok_or(PakError::IntegerOverflow {
                 context: "stored entry size",
             })?;
-        stored_sizes.push(
-            u32::try_from(stored_size).map_err(|_| PakError::LimitExceeded {
-                resource: "stored entry bytes",
-                requested: stored_size,
-                limit: u32::MAX as u64,
-            })?,
-        );
+        patch.stored = u32::try_from(stored_size).map_err(|_| PakError::LimitExceeded {
+            resource: "stored entry bytes",
+            requested: stored_size,
+            limit: u32::MAX as u64,
+        })?;
     }
 
     let archive_end = output.absolute_position()?;
-    for (offset, size) in size_patches.into_iter().zip(stored_sizes) {
-        output.seek_logical(offset)?;
-        output.write_u32(size)?;
+    for patch in size_patches {
+        output.seek_logical(patch.offset)?;
+        output.write_u32(patch.stored)?;
     }
     output.seek_absolute(archive_end)?;
     output.flush()?;
@@ -1190,7 +1215,7 @@ fn validate_wire_entry(
     Ok(())
 }
 
-fn write_xbox_alignment<W: Write + Seek>(output: &mut WireWriter<'_, W>) -> Result<()> {
+fn write_alignment<W: Write + Seek>(output: &mut WireWriter<'_, W>) -> Result<()> {
     let remainder = output.logical_position()? % 8;
     let padding = if remainder <= 5 {
         6 - remainder

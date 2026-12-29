@@ -17,6 +17,28 @@ pub enum FlatProfile {
     Plain,
     /// Unobfuscated stream with an eight-byte-aligned prefix before each payload.
     Xbox360,
+    /// PvZ on PlayStation 3. Aligned payloads with a per-file compression marker.
+    Ps3,
+}
+
+impl FlatProfile {
+    pub(crate) const fn aligned(self) -> bool {
+        matches!(self, Self::Xbox360 | Self::Ps3)
+    }
+
+    pub(crate) fn entry_compression(
+        self,
+        default: PakCompression,
+        per_file: Option<PakCompression>,
+        size: u64,
+    ) -> PakCompression {
+        match self {
+            // A zero logical size is the on-disk marker for uncompressed data.
+            Self::Ps3 if size == 0 => PakCompression::None,
+            Self::Ps3 => per_file.unwrap_or(default),
+            _ => default,
+        }
+    }
 }
 
 /// Payload encoding used by flat PAK entries.
@@ -72,6 +94,15 @@ impl PakFormat {
         Self::Flat {
             profile: FlatProfile::Xbox360,
             compression,
+        }
+    }
+
+    /// PS3 PvZ always stores both lengths. This default applies to entries
+    /// without a per-file setting. Existing files keep their storage method.
+    pub const fn ps3(default_compression: PakCompression) -> Self {
+        Self::Flat {
+            profile: FlatProfile::Ps3,
+            compression: default_compression,
         }
     }
 }
@@ -144,6 +175,8 @@ pub enum PakDirectoryLayout {
     Uncompressed,
     CanonicalZlib,
     LegacyToolkitZlib,
+    /// Stored size followed by the uncompressed size, or zero for raw data.
+    Ps3PerEntry,
 }
 
 /// Wire properties detected while decoding.

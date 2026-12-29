@@ -5,7 +5,9 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::OnceLock;
 
 use crate::error::{PakError, Result};
-use crate::options::{EncodeOptions, PakFormat, PakSourceInfo, ZipCompression};
+use crate::options::{
+    EncodeOptions, FlatProfile, PakCompression, PakFormat, PakSourceInfo, ZipCompression,
+};
 use crate::path::PakPath;
 
 #[cfg(feature = "serde")]
@@ -146,6 +148,8 @@ pub struct PakEntryInfo {
     pub(crate) stored_size: u64,
     pub(crate) original_size: u64,
     pub(crate) zip: Option<ZipEntryMetadata>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(crate) flat_compression: Option<PakCompression>,
 }
 
 impl PakEntryInfo {
@@ -169,6 +173,11 @@ impl PakEntryInfo {
         self.original_size
     }
 
+    /// Storage method of this flat entry. ZIP entries have their own metadata.
+    pub const fn flat_compression(&self) -> Option<PakCompression> {
+        self.flat_compression
+    }
+
     pub fn zip_metadata(&self) -> Option<&ZipEntryMetadata> {
         self.zip.as_ref()
     }
@@ -184,6 +193,8 @@ pub struct PakEntry {
     zip: Option<ZipEntryMetadata>,
     #[cfg_attr(feature = "serde", serde(with = "serde_bytes"))]
     data: Vec<u8>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    ps3_compression: Option<PakCompression>,
 }
 
 impl PakEntry {
@@ -194,6 +205,7 @@ impl PakEntry {
             timestamp: PakTimestamp::None,
             zip: None,
             data: data.into(),
+            ps3_compression: None,
         }
     }
 
@@ -210,6 +222,7 @@ impl PakEntry {
             timestamp: PakTimestamp::None,
             zip: Some(ZipEntryMetadata::new(ZipCompression::Stored)),
             data: Vec::new(),
+            ps3_compression: None,
         }
     }
 
@@ -222,12 +235,25 @@ impl PakEntry {
             timestamp: PakTimestamp::None,
             zip: Some(metadata),
             data: target.into(),
+            ps3_compression: None,
         }
     }
 
     pub fn with_popcap_time(mut self, time: u64) -> Self {
         self.timestamp = PakTimestamp::PopCap(time);
         self
+    }
+
+    /// Choose a storage method for PS3 output. Other formats ignore this setting.
+    pub fn with_ps3_compression(mut self, compression: PakCompression) -> Self {
+        self.ps3_compression = Some(compression);
+        self
+    }
+
+    /// Recorded PS3 override. See [`PakArchive::entry_flat_compression`] for the
+    /// effective method after applying the output format and empty-file rule.
+    pub const fn ps3_compression(&self) -> Option<PakCompression> {
+        self.ps3_compression
     }
 
     pub fn with_zip_metadata(
@@ -266,19 +292,20 @@ impl PakEntry {
         self.data
     }
 
-    pub(crate) fn decoded(
-        path: PakPath,
-        kind: PakEntryKind,
-        timestamp: PakTimestamp,
-        zip: Option<ZipEntryMetadata>,
-        data: Vec<u8>,
-    ) -> Self {
+    pub(crate) fn decoded(info: PakEntryInfo, format: PakFormat, data: Vec<u8>) -> Self {
         Self {
-            path,
-            kind,
-            timestamp,
-            zip,
+            path: info.path,
+            kind: info.kind,
+            timestamp: info.timestamp,
+            zip: info.zip,
             data,
+            ps3_compression: match format {
+                PakFormat::Flat {
+                    profile: FlatProfile::Ps3,
+                    ..
+                } => info.flat_compression,
+                _ => None,
+            },
         }
     }
 }
@@ -430,6 +457,46 @@ impl PakArchive {
 
     pub fn entry_at(&self, index: usize) -> Option<&PakEntry> {
         self.entries.get(index)
+    }
+
+    /// The storage method the writer will use, or `None` for ZIP or a missing entry.
+    pub fn entry_flat_compression(&self, index: usize) -> Option<PakCompression> {
+        let entry = self.entry_at(index)?;
+        let PakFormat::Flat {
+            profile,
+            compression,
+        } = self.options.format
+        else {
+            return None;
+        };
+        Some(profile.entry_compression(compression, entry.ps3_compression, entry.data.len() as u64))
+    }
+
+    /// Override PS3 storage for one file. Pass `None` to use the archive default.
+    /// Empty PS3 files are always written raw.
+    pub fn set_entry_ps3_compression(
+        &mut self,
+        index: usize,
+        compression: Option<PakCompression>,
+    ) -> Result<()> {
+        if !matches!(
+            self.options.format,
+            PakFormat::Flat {
+                profile: FlatProfile::Ps3,
+                ..
+            }
+        ) {
+            return Err(PakError::IncompatibleMetadata {
+                entry: Some(index),
+                message: "per-file flat compression requires PS3 output",
+            });
+        }
+        let entries = self.entries.len();
+        self.entries
+            .get_mut(index)
+            .ok_or(PakError::InvalidEntryIndex { index, entries })?
+            .ps3_compression = compression;
+        Ok(())
     }
 
     pub fn find_entry(&self, path: impl AsRef<[u8]>) -> Option<usize> {

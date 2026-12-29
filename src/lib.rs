@@ -1,7 +1,7 @@
 //! Pure Rust indexed reader and canonical writer for PopCap PAK archives.
 //!
 //! The crate supports XOR-obfuscated PC archives, canonical plain archives,
-//! aligned Xbox 360 archives, and (with the default `tv` feature) ZIP-backed
+//! aligned Xbox 360 and PS3 PvZ archives, and (with the default `tv` feature) ZIP-backed
 //! TV archives. [`PakReader`] indexes seekable inputs and materializes only the
 //! entry being read. [`PakWriter`] accepts independent `Read` sources so large
 //! archives can also be created without owning every payload. Flat writers emit Twinning's canonical

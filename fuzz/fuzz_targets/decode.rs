@@ -4,23 +4,21 @@ use libfuzzer_sys::fuzz_target;
 use std::io::Cursor;
 
 use pak_archive::{
-    CompatibilityMode, DecodeLimits, DecodeOptions, FlatProfile, PakCompression, PakFormat,
+    CompatibilityMode, DecodeLimits, DecodeOptions, PakCompression, PakFormat,
     PakFormatHint, PakReader, ValidationMode, from_bytes_with_options, to_bytes,
 };
 
 fuzz_target!(|data: &[u8]| {
     let (selector, payload) = data.split_first().map_or((0, data), |(head, tail)| (*head, tail));
-    let format_hint = match selector % 7 {
+    let format_hint = match selector % 8 {
         0 => PakFormatHint::Auto,
         1 => PakFormatHint::Exact(PakFormat::pc(PakCompression::None)),
         2 => PakFormatHint::Exact(PakFormat::pc(PakCompression::Zlib)),
         3 => PakFormatHint::Exact(PakFormat::plain(PakCompression::None)),
         4 => PakFormatHint::Exact(PakFormat::plain(PakCompression::Zlib)),
         5 => PakFormatHint::Exact(PakFormat::xbox360(PakCompression::None)),
-        _ => PakFormatHint::Exact(PakFormat::Flat {
-            profile: FlatProfile::Xbox360,
-            compression: PakCompression::Zlib,
-        }),
+        6 => PakFormatHint::Exact(PakFormat::xbox360(PakCompression::Zlib)),
+        _ => PakFormatHint::Exact(PakFormat::ps3(PakCompression::Zlib)),
     };
     let options = DecodeOptions {
         limits: DecodeLimits {

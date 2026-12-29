@@ -31,6 +31,15 @@ struct Candidate {
     layout: PakDirectoryLayout,
 }
 
+/// The second length in a PS3 directory is also a storage marker. Resolve it
+/// before checking limits, including during the metadata-only probe.
+#[derive(Clone, Copy)]
+struct EntrySizes {
+    stored: u32,
+    logical: u32,
+    compression: PakCompression,
+}
+
 impl Candidate {
     const fn format(self) -> PakFormat {
         PakFormat::Flat {
@@ -60,9 +69,19 @@ pub(crate) fn index<R: Read + Seek>(
         options.limits.max_archive_bytes,
     )?;
     let candidates = candidates(raw_magic, options)?;
-    let mut successes = Vec::new();
+    let mut successes: Vec<(Candidate, usize)> = Vec::new();
     let mut attempts = Vec::new();
     for candidate in candidates {
+        // A PS3 archive containing only zlib streams has the exact same wire
+        // layout as canonical Xbox 360 zlib. Preserve the existing auto result
+        // and avoid a second scan. An exact PS3 hint has only one candidate.
+        if candidate.profile == FlatProfile::Ps3
+            && successes.iter().any(|(c, _)| {
+                c.profile == FlatProfile::Xbox360 && c.layout == PakDirectoryLayout::CanonicalZlib
+            })
+        {
+            continue;
+        }
         match probe_candidate(reader, archive_len, candidate, options) {
             Ok(entry_count) => successes.push((candidate, entry_count)),
             Err(error) => attempts.push(FormatAttempt {
@@ -79,6 +98,7 @@ pub(crate) fn index<R: Read + Seek>(
     // Empty archives have no payload from which compression or alignment can
     // be inferred. Auto mode intentionally resolves them to the simplest form.
     if matches!(options.format_hint, PakFormatHint::Auto)
+        && successes.len() > 1
         && successes.iter().all(|(_, entry_count)| *entry_count == 0)
     {
         successes.retain(|(candidate, _)| {
@@ -150,18 +170,7 @@ fn probe_candidate<R: Read + Seek>(
     let mut sizes = Vec::new();
     let mut total_uncompressed = 0_u64;
     let mut total_path_bytes = 0_u64;
-    loop {
-        let marker_offset = cursor.position()?;
-        let marker = cursor.u8("directory marker")?;
-        if marker == 0x80 {
-            break;
-        }
-        if marker != 0 {
-            return Err(PakError::InvalidMarker {
-                offset: marker_offset,
-                marker,
-            });
-        }
+    while cursor.next_entry(candidate.profile)? {
         if sizes.len() >= options.limits.max_entries {
             return Err(PakError::LimitExceeded {
                 resource: "entry count",
@@ -182,16 +191,11 @@ fn probe_candidate<R: Read + Seek>(
             options.limits.max_total_path_bytes,
         )?;
         cursor.skip(path_length as u64, "entry path")?;
-        let first_size = cursor.u32("entry size")?;
-        let (stored_size, original_size) = match candidate.layout {
-            PakDirectoryLayout::Uncompressed => (first_size, first_size),
-            PakDirectoryLayout::CanonicalZlib => (first_size, cursor.u32("entry original size")?),
-            PakDirectoryLayout::LegacyToolkitZlib => (cursor.u32("entry stored size")?, first_size),
-        };
+        let size = cursor.entry_sizes(candidate.layout)?;
         let _time = cursor.u64("entry time")?;
         enforce_entry_limits(
-            stored_size as u64,
-            original_size as u64,
+            size.stored as u64,
+            size.logical as u64,
             &mut total_uncompressed,
             options.limits,
         )?;
@@ -201,7 +205,7 @@ fn probe_candidate<R: Read + Seek>(
                 context: "candidate entry sizes",
                 requested: sizes.len() as u64 + 1,
             })?;
-        sizes.push((stored_size as u64, original_size as u64));
+        sizes.push(size);
     }
     enforce_limit(
         "directory bytes",
@@ -209,21 +213,22 @@ fn probe_candidate<R: Read + Seek>(
         options.limits.max_directory_bytes,
     )?;
 
-    for (stored_size, _) in &sizes {
-        if candidate.profile == FlatProfile::Xbox360 {
-            read_xbox_alignment(&mut cursor, options.validation)?;
+    for size in &sizes {
+        let offset = cursor.skip_payload(
+            candidate.profile,
+            options.validation,
+            size.stored as u64,
+            size.compression,
+        )?;
+        if candidate.profile == FlatProfile::Xbox360
+            && candidate.layout == PakDirectoryLayout::CanonicalZlib
+            && size.logical == 0
+            && options.format_hint == PakFormatHint::Auto
+        {
+            // A raw PS3 file can itself begin with a valid zlib header.
+            // Only a genuinely empty stream can be an Xbox file of size zero.
+            check_empty_stream(&mut cursor, offset, size.stored as u64)?;
         }
-        let payload_offset = cursor.position()?;
-        if candidate.compression == PakCompression::Zlib {
-            validate_zlib_header_at(&mut cursor, payload_offset, *stored_size)?;
-        }
-        let payload_end =
-            payload_offset
-                .checked_add(*stored_size)
-                .ok_or(PakError::IntegerOverflow {
-                    context: "entry payload end",
-                })?;
-        cursor.seek(payload_end, "entry payload")?;
     }
     let final_position = cursor.position()?;
     if final_position != archive_len {
@@ -250,7 +255,7 @@ fn candidates(raw_magic: u32, options: DecodeOptions) -> Result<Vec<Candidate>> 
         }) => {
             let expected = match profile {
                 FlatProfile::PcXor => PC_MAGIC,
-                FlatProfile::Plain | FlatProfile::Xbox360 => PAK_MAGIC,
+                FlatProfile::Plain | FlatProfile::Xbox360 | FlatProfile::Ps3 => PAK_MAGIC,
             };
             if raw_magic != expected {
                 return Err(PakError::InvalidMagic {
@@ -283,6 +288,14 @@ fn candidates(raw_magic: u32, options: DecodeOptions) -> Result<Vec<Candidate>> 
                     options.compatibility,
                 );
             }
+            if raw_magic == PAK_MAGIC {
+                append_layouts(
+                    &mut output,
+                    FlatProfile::Ps3,
+                    PakCompression::Zlib,
+                    options.compatibility,
+                );
+            }
         }
     }
     Ok(output)
@@ -294,6 +307,14 @@ fn append_layouts(
     compression: PakCompression,
     compatibility: CompatibilityMode,
 ) {
+    if profile == FlatProfile::Ps3 {
+        output.push(Candidate {
+            profile,
+            compression,
+            layout: PakDirectoryLayout::Ps3PerEntry,
+        });
+        return;
+    }
     match compression {
         PakCompression::None => output.push(Candidate {
             profile,
@@ -340,18 +361,7 @@ fn parse_candidate<R: Read + Seek>(
     let mut entries = Vec::new();
     let mut total_uncompressed = 0_u64;
     let mut total_path_bytes = 0_u64;
-    loop {
-        let marker_offset = cursor.position()?;
-        let marker = cursor.u8("directory marker")?;
-        if marker == 0x80 {
-            break;
-        }
-        if marker != 0 {
-            return Err(PakError::InvalidMarker {
-                offset: marker_offset,
-                marker,
-            });
-        }
+    while cursor.next_entry(candidate.profile)? {
         if entries.len() >= options.limits.max_entries {
             return Err(PakError::LimitExceeded {
                 resource: "entry count",
@@ -379,16 +389,11 @@ fn parse_candidate<R: Read + Seek>(
             options.limits.max_total_path_bytes,
         )?;
         let path = PakPath::from(cursor.bytes(path_length, "entry path")?);
-        let first_size = cursor.u32("entry size")?;
-        let (stored_size, original_size) = match candidate.layout {
-            PakDirectoryLayout::Uncompressed => (first_size, first_size),
-            PakDirectoryLayout::CanonicalZlib => (first_size, cursor.u32("entry original size")?),
-            PakDirectoryLayout::LegacyToolkitZlib => (cursor.u32("entry stored size")?, first_size),
-        };
+        let size = cursor.entry_sizes(candidate.layout)?;
         let time = cursor.u64("entry time")?;
         enforce_entry_limits(
-            stored_size as u64,
-            original_size as u64,
+            size.stored as u64,
+            size.logical as u64,
             &mut total_uncompressed,
             options.limits,
         )?;
@@ -397,8 +402,9 @@ fn parse_candidate<R: Read + Seek>(
                 path,
                 kind: PakEntryKind::File,
                 timestamp: PakTimestamp::PopCap(time),
-                stored_size: stored_size as u64,
-                original_size: original_size as u64,
+                stored_size: size.stored as u64,
+                original_size: size.logical as u64,
+                flat_compression: Some(size.compression),
                 zip: None,
             },
             payload_offset: 0,
@@ -411,20 +417,12 @@ fn parse_candidate<R: Read + Seek>(
     )?;
 
     for entry in &mut entries {
-        if candidate.profile == FlatProfile::Xbox360 {
-            read_xbox_alignment(&mut cursor, options.validation)?;
-        }
-        entry.payload_offset = cursor.position()?;
-        if candidate.compression == PakCompression::Zlib {
-            validate_zlib_header(&mut cursor, entry)?;
-        }
-        let payload_end = entry
-            .payload_offset
-            .checked_add(entry.info.stored_size)
-            .ok_or(PakError::IntegerOverflow {
-                context: "entry payload end",
-            })?;
-        cursor.seek(payload_end, "entry payload")?;
+        entry.payload_offset = cursor.skip_payload(
+            candidate.profile,
+            options.validation,
+            entry.info.stored_size,
+            entry.info.flat_compression.expect("flat entry"),
+        )?;
     }
     let final_position = cursor.position()?;
     if final_position != archive_len {
@@ -438,10 +436,18 @@ fn parse_candidate<R: Read + Seek>(
     let separator = detect_path_separator(entries.iter().map(|entry| &entry.info.path));
     let mut source = candidate.source();
     source.path_separator = separator;
+    if candidate.profile == FlatProfile::Ps3
+        && options.format_hint == PakFormatHint::Auto
+        && entries
+            .iter()
+            .all(|e| e.info.flat_compression == Some(PakCompression::None))
+    {
+        source.format = PakFormat::ps3(PakCompression::None);
+    }
     Ok(FlatIndex { source, entries })
 }
 
-fn read_xbox_alignment<R: Read + Seek>(
+fn read_alignment<R: Read + Seek>(
     cursor: &mut WireCursor<'_, R>,
     validation: ValidationMode,
 ) -> Result<()> {
@@ -449,7 +455,7 @@ fn read_xbox_alignment<R: Read + Seek>(
     let padding = cursor.u16("payload alignment length")? as usize;
     if validation == ValidationMode::Strict && !(1..=8).contains(&padding) {
         return Err(PakError::invalid(
-            "Xbox 360 payload alignment",
+            "flat payload alignment",
             prefix_offset,
             format!("padding length {padding} is outside 1..=8"),
         ));
@@ -457,7 +463,7 @@ fn read_xbox_alignment<R: Read + Seek>(
     let padding_is_zero = cursor.consume_and_check_zero(padding, "payload alignment")?;
     if validation == ValidationMode::Strict && !padding_is_zero {
         return Err(PakError::invalid(
-            "Xbox 360 payload alignment",
+            "flat payload alignment",
             prefix_offset,
             "padding contains non-zero bytes",
         ));
@@ -465,7 +471,7 @@ fn read_xbox_alignment<R: Read + Seek>(
     let position = cursor.position()?;
     if position % 8 != 0 {
         return Err(PakError::invalid(
-            "Xbox 360 payload alignment",
+            "flat payload alignment",
             position,
             "payload does not begin on an eight-byte boundary",
         ));
@@ -473,11 +479,35 @@ fn read_xbox_alignment<R: Read + Seek>(
     Ok(())
 }
 
-fn validate_zlib_header<R: Read + Seek>(
+fn check_empty_stream<R: Read + Seek>(
     cursor: &mut WireCursor<'_, R>,
-    entry: &FlatEntry,
+    offset: u64,
+    stored: u64,
 ) -> Result<()> {
-    validate_zlib_header_at(cursor, entry.payload_offset, entry.info.stored_size)
+    use flate2::{Decompress, FlushDecompress, Status};
+
+    cursor.seek(offset, "empty zlib stream")?;
+    let mut decoder = Decompress::new(true);
+    let mut chunk = [0; 256];
+    while decoder.total_in() < stored {
+        let before = decoder.total_in();
+        let length = (stored - before).min(chunk.len() as u64) as usize;
+        cursor.read_exact(&mut chunk[..length], "empty zlib stream")?;
+        let status = decoder.decompress(&chunk[..length], &mut [0], FlushDecompress::None);
+        if decoder.total_out() != 0 || decoder.total_in() != before + length as u64 {
+            break;
+        }
+        match status {
+            Ok(Status::StreamEnd) if decoder.total_in() == stored => return Ok(()),
+            Ok(Status::Ok) => {}
+            _ => break,
+        }
+    }
+    Err(PakError::invalid(
+        "zlib payload",
+        offset,
+        "expected an empty zlib stream",
+    ))
 }
 
 fn validate_zlib_header_at<R: Read + Seek>(
@@ -564,7 +594,7 @@ pub(crate) fn detect_path_separator<'a>(paths: impl Iterator<Item = &'a PakPath>
 pub(crate) const fn xor_key(profile: FlatProfile) -> Option<u8> {
     match profile {
         FlatProfile::PcXor => Some(PC_XOR_KEY),
-        FlatProfile::Plain | FlatProfile::Xbox360 => None,
+        FlatProfile::Plain | FlatProfile::Xbox360 | FlatProfile::Ps3 => None,
     }
 }
 
@@ -636,6 +666,65 @@ impl<'a, R: Read + Seek> WireCursor<'a, R> {
 
     fn position(&mut self) -> Result<u64> {
         Ok(self.reader.stream_position()?)
+    }
+
+    fn next_entry(&mut self, profile: FlatProfile) -> Result<bool> {
+        let offset = self.position()?;
+        let marker = self.u8("directory marker")?;
+        match marker {
+            // The PS3 reader tests the sign bit only. Writers emit 00 and 80.
+            flags if profile == FlatProfile::Ps3 => Ok(flags & 0x80 == 0),
+            0 => Ok(true),
+            0x80 => Ok(false),
+            _ => Err(PakError::InvalidMarker { offset, marker }),
+        }
+    }
+
+    fn entry_sizes(&mut self, layout: PakDirectoryLayout) -> Result<EntrySizes> {
+        let first = self.u32("entry size")?;
+        let (stored, logical, compression) = match layout {
+            PakDirectoryLayout::Uncompressed => (first, first, PakCompression::None),
+            PakDirectoryLayout::CanonicalZlib => (
+                first,
+                self.u32("entry original size")?,
+                PakCompression::Zlib,
+            ),
+            PakDirectoryLayout::LegacyToolkitZlib => {
+                (self.u32("entry stored size")?, first, PakCompression::Zlib)
+            }
+            PakDirectoryLayout::Ps3PerEntry => match self.u32("entry original size")? {
+                0 => (first, first, PakCompression::None),
+                original => (first, original, PakCompression::Zlib),
+            },
+        };
+        Ok(EntrySizes {
+            stored,
+            logical,
+            compression,
+        })
+    }
+
+    fn skip_payload(
+        &mut self,
+        profile: FlatProfile,
+        validation: ValidationMode,
+        stored: u64,
+        compression: PakCompression,
+    ) -> Result<u64> {
+        if profile.aligned() {
+            read_alignment(self, validation)?;
+        }
+        let offset = self.position()?;
+        if compression == PakCompression::Zlib {
+            validate_zlib_header_at(self, offset, stored)?;
+        }
+        let end = offset
+            .checked_add(stored)
+            .ok_or(PakError::IntegerOverflow {
+                context: "entry payload end",
+            })?;
+        self.seek(end, "entry payload")?;
+        Ok(offset)
     }
 
     fn seek(&mut self, position: u64, context: &'static str) -> Result<()> {
