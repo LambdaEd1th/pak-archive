@@ -339,3 +339,12 @@ fn batch_delete_validates_all_original_positions_then_keeps_directory_order() {
     assert!(archive.is_empty());
     assert_eq!(archive.find_entry("even"), None);
 }
+
+#[test]
+fn single_file_preflight_accepts_raw_paths_and_checks_field_widths() {
+    use pak_archive::validate_entry_for_write;
+    assert!(validate_entry_for_write(0, [0xff; 255], u32::MAX.into()).is_ok());
+    assert!(validate_entry_for_write(0, [], 1).is_err());
+    assert!(validate_entry_for_write(0, "箱".repeat(86), 1).is_err());
+    assert!(validate_entry_for_write(0, b"ok", u64::from(u32::MAX) + 1).is_err());
+}

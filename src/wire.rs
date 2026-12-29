@@ -170,6 +170,18 @@ impl<'a, W: Write> WireWriter<'a, W> {
         self.position
     }
 
+    // Stored bytes are already encoded for this profile, including PC XOR.
+    pub(crate) fn copy_encoded(&mut self, bytes: &[u8]) -> Result<()> {
+        self.writer.write_all(bytes)?;
+        self.position =
+            self.position
+                .checked_add(bytes.len() as u64)
+                .ok_or(PakError::IntegerOverflow {
+                    context: "encoded output position",
+                })?;
+        Ok(())
+    }
+
     pub(crate) fn write_u16(&mut self, value: u16) -> Result<()> {
         self.write_all(&value.to_le_bytes())?;
         Ok(())

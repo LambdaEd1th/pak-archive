@@ -99,16 +99,31 @@ impl<R: Read + Seek> XctdReader<R> {
         self.inner
     }
 
-    fn load_group(&mut self) -> io::Result<Group> {
-        let index = self.starts.partition_point(|&start| start <= self.position) - 1;
+    pub(super) fn groups(&self) -> usize {
+        self.starts.len() - 1
+    }
+
+    pub(super) fn expanded_size(&self, index: usize) -> usize {
+        (self.starts[index + 1] - self.starts[index]) as usize
+    }
+
+    // The first physical slot shares its space with the table. The last
+    // may be short. The decoder and incremental encoder use identical bounds.
+    pub(super) fn slot(&self, index: usize) -> std::ops::Range<u64> {
         let offset = index as u64 * GROUP as u64;
         let skip = if index == 0 {
-            HEADER + (self.starts.len() - 1) * 4
+            HEADER + self.groups() * 4
         } else {
             0
         };
-        let length = (self.physical_len - offset).min(GROUP as u64) as usize - skip;
-        self.inner.seek(SeekFrom::Start(offset + skip as u64))?;
+        (offset + skip as u64)..self.physical_len.min(offset + GROUP as u64)
+    }
+
+    fn load_group(&mut self) -> io::Result<Group> {
+        let index = self.starts.partition_point(|&start| start <= self.position) - 1;
+        let slot = self.slot(index);
+        let length = (slot.end - slot.start) as usize;
+        self.inner.seek(SeekFrom::Start(slot.start))?;
         let mut data = vec![0; length];
         self.inner.read_exact(&mut data)?;
         let start = self.starts[index];

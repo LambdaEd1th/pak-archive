@@ -2,7 +2,7 @@
 
 use super::PakWriter;
 use crate::archive::validate_entry_path;
-use crate::{PakArchive, PakCompression, PakError, PakPath, Result};
+use crate::{PakArchive, PakCompression, PakError, Result};
 
 pub(super) struct WritePlan {
     pub entries: Vec<PlannedEntry>,
@@ -26,7 +26,7 @@ impl WritePlan {
             })?;
         let mut input_size = 0u64;
         for (index, entry) in writer.entries.iter().enumerate() {
-            validate_wire_entry(index, &entry.path, entry.original_size)?;
+            validate_entry_for_write(index, entry.path(), entry.original_size)?;
             input_size =
                 input_size
                     .checked_add(entry.original_size)
@@ -51,6 +51,19 @@ impl WritePlan {
         })
     }
 
+    // XCTD always contains raw Xbox entries. Reject incompatible layouts
+    // before starting a potentially expensive group comparison.
+    pub(super) fn xctd_len(&self, writer: &PakWriter<'_>) -> Option<u64> {
+        let mut offset = writer.entries.iter().try_fold(9u64, |pos, entry| {
+            pos.checked_add(14 + entry.path.as_bytes().len() as u64)
+        })?;
+        for item in &self.entries {
+            let padding = super::encode::padding(offset, item.alignment?);
+            offset = offset.checked_add(2 + padding + u64::from(item.stored))?;
+        }
+        Some(offset)
+    }
+
     // Bound the space for the first group's length table before encoding starts.
     pub fn xctd_size_bound(&self) -> u64 {
         self.input_size
@@ -59,10 +72,16 @@ impl WritePlan {
     }
 }
 
-pub(super) fn validate_wire_entry(index: usize, path: &PakPath, original_size: u64) -> Result<()> {
+/// Check one proposed path and payload length before applying a batch edit.
+/// The index is used only for error reporting. Separator conversion preserves
+/// the encoded path length.
+pub fn validate_entry_for_write(
+    index: usize,
+    path: impl AsRef<[u8]>,
+    original_size: u64,
+) -> Result<()> {
+    let path = path.as_ref();
     validate_entry_path(index, path)?;
-    // Replacing a path separator never changes the encoded length.
-    let path = path.as_bytes();
     if path.len() > u8::MAX as usize {
         return Err(PakError::invalid(
             "entry path",
@@ -86,7 +105,7 @@ impl PakArchive {
     /// fit the on-disk representation. Compressed sizes are checked when encoded.
     pub fn validate_for_write(&self) -> Result<()> {
         for (index, entry) in self.entries().iter().enumerate() {
-            validate_wire_entry(index, entry.path(), entry.data().len() as u64)?;
+            validate_entry_for_write(index, entry.path(), entry.data().len() as u64)?;
         }
         Ok(())
     }

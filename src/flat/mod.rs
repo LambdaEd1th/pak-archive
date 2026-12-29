@@ -82,7 +82,7 @@ pub(crate) fn read_xctd<R: Read + Seek>(
     entries
         .try_reserve_exact(index.entries.len())
         .map_err(|_| PakError::allocation::<PakEntry>("archive entries", index.entries.len()))?;
-    for entry in index.entries {
+    for (i, entry) in index.entries.into_iter().enumerate() {
         let info = entry.info;
         if let Some(alignment) = XCTD_INNER
             .profile
@@ -90,7 +90,12 @@ pub(crate) fn read_xctd<R: Read + Seek>(
         {
             payload::read_alignment(&mut cursor, options.validation, alignment)?;
         }
-        let data = cursor.read_payload(info.stored_size)?;
+        let data = cursor
+            .read_payload(info.stored_size)
+            .map_err(|error| match error {
+                PakError::Io(source) => PakError::EntryIo { index: i, source },
+                other => other,
+            })?;
         entries.push(PakEntry::decoded(info, index.source.format, data));
     }
     cursor.check_end()?;

@@ -50,7 +50,7 @@ impl<'a, W: Write + Seek> XctdWriter<'a, W> {
 
     fn encode_frame(&mut self, finishing: bool) -> io::Result<()> {
         let bytes = self.encoder.encode_chunk(&self.frame);
-        if bytes.len() > u16::MAX as usize || self.packed.len() + 2 + bytes.len() > self.capacity {
+        if !append_frame(&mut self.packed, self.capacity, &bytes) {
             // If a raw group holds more, use it and carry the unused frame
             // suffix forward. Otherwise retry the frame in a new LZX stream.
             let raw = self.decoded < self.capacity - 2;
@@ -62,9 +62,6 @@ impl<'a, W: Write + Seek> XctdWriter<'a, W> {
             }
             self.emit_group(finishing && self.frame.is_empty(), raw)?;
         } else {
-            self.packed
-                .extend_from_slice(&(bytes.len() as u16).to_be_bytes());
-            self.packed.extend_from_slice(&bytes);
             self.decoded += self.frame.len();
             if self.decoded <= self.capacity - 2 {
                 self.raw.extend_from_slice(&self.frame);
@@ -148,7 +145,16 @@ impl<'a, W: Write + Seek> XctdWriter<'a, W> {
     }
 }
 
-fn encoder(level: CompressionLevel) -> Encoder {
+pub(super) fn append_frame(packed: &mut Vec<u8>, capacity: usize, bytes: &[u8]) -> bool {
+    if bytes.len() > u16::MAX as usize || packed.len() + 2 + bytes.len() > capacity {
+        return false;
+    }
+    packed.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+    packed.extend_from_slice(bytes);
+    true
+}
+
+pub(super) fn encoder(level: CompressionLevel) -> Encoder {
     let strategy = match level {
         CompressionLevel::Fast => Strategy::LiteralOnly,
         CompressionLevel::Default | CompressionLevel::Best => Strategy::Optimal,

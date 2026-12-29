@@ -3,6 +3,8 @@
 //! LZX stream, independently of PAK entry boundaries.
 
 mod reader;
+mod reuse;
+pub(crate) use reuse::GroupEdits;
 mod writer;
 
 pub(crate) use reader::XctdReader;

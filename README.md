@@ -21,7 +21,7 @@ pak-archive = { git = "https://github.com/LambdaEd1th/pak-archive" }
 - Twinning's canonical `stored_size`, `original_size`, `time` directory order;
 - read compatibility with the former Toolkit writer's reversed zlib sizes.
 
-Paths are stored as [`PakPath`](src/path.rs) bytes rather than forced UTF-8, so
+Paths are stored as [`PakPath`](src/path.rs) bytes, so
 unusual archives remain round-trippable. `PakPath::to_safe_relative_path`
 performs the validation required before extracting to the host filesystem.
 
@@ -33,14 +33,14 @@ use pak_archive::{from_bytes, to_bytes};
 let source = std::fs::read("main.pak")?;
 let mut archive = from_bytes(&source)?;
 if let Some(index) = archive.find_entry("properties\\example.rton") {
-    archive.replace_entry_data(index, b"replacement".to_vec())?;
+    archive.set_entry_data(index, b"replacement".to_vec())?;
 }
 std::fs::write("main-edited.pak", to_bytes(&archive)?)?;
 
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-Create a new archive with a format that cannot represent invalid combinations:
+Select a format when creating an archive.
 
 ```rust
 use pak_archive::{
@@ -63,15 +63,17 @@ let bytes = to_bytes(&archive)?;
 
 ## Indexed and streaming access
 
-`PakReader` requires `Read + Seek`, parses only the directory, and leaves entry
-payloads in the source until requested:
+`PakReader` requires `Read + Seek`. It checks the directory, alignment and
+stream headers while indexing. Reading alignment in XCTD may decompress
+several groups. For a complete archive, `from_bytes` and `from_seekable_reader`
+read XCTD in a single pass.
 
 ```rust
 use std::fs::File;
-use std::io::Read;
+use std::io::{BufReader, Read};
 use pak_archive::PakReader;
 
-let mut pak = PakReader::new(File::open("main.pak")?)?;
+let mut pak = PakReader::new(BufReader::new(File::open("main.pak")?))?;
 let index = pak.find_entry("images\\icon.ptx").expect("entry exists");
 let info = pak.entry_info(index).unwrap();
 println!("{}: {} bytes", info.path(), info.original_size());
@@ -224,6 +226,12 @@ timestamp edits. Every entry represents a file. Directory names are part of
 the file path. Use `set_format(format)` or `set_options(options)` to change
 the output settings while keeping existing paths, timestamps and PS3 overrides.
 
+Clones share immutable file bytes. Use `set_entry_data` to discard the old
+payload or `replace_entry_data` to retrieve it. `remove_entries` checks all
+positions before removing duplicates and retaining surviving files in order.
+Use `validate_entry_for_write` before a batch edit and `validate_for_write`
+before publishing a draft. The wire path limit is 255 bytes.
+
 `PakReader::from_range` reads a PAK embedded inside a larger seekable source.
 `PakReader::index_snapshot` produces a detached index that can be attached to
 independent handles for parallel extraction without reparsing the directory.
@@ -231,6 +239,31 @@ independent handles for parallel extraction without reparsing the directory.
 
 `to_path_atomic` writes through a sibling temporary file so failure or
 cancellation does not replace the destination.
+
+## Incremental saving
+
+Use `to_bytes_reusing` or `to_path_atomic_reusing` when the original bytes
+are available. The library compares decoded contents before copying zlib
+streams or XCTD groups. It stages changed XCTD slots until all groups fit.
+Changing output settings, an incompatible layout, a group larger than
+16 MiB expanded, or insufficient slot space triggers a full rebuild.
+The archive itself retains no copy of the encoded input.
+
+```rust
+use pak_archive::{from_bytes, to_path_atomic_reusing};
+
+let original = std::fs::read("main.pak")?;
+let mut archive = from_bytes(&original)?;
+if let Some(index) = archive.find_entry("notes.txt") {
+    archive.set_entry_data(index, b"new text")?;
+}
+let report = to_path_atomic_reusing(&archive, &original, "edited.pak")?;
+println!("{:?}", report.reuse);
+# Ok::<(), pak_archive::PakError>(())
+```
+
+`to_path_atomic_reusing_with_progress` also accepts a cancellation callback.
+Use the regular writers when a fresh canonical encoding is required.
 
 ## Resource limits and features
 
@@ -252,6 +285,10 @@ The `fuzz/` package contains a `cargo-fuzz` decode/round-trip target. The test
 suite also covers fixed canonical bytes, legacy fields, malformed bounds,
 non-UTF-8 paths, strict alignment, lazy reads, and a byte-exact
 real PvZ `main.pak` when the local corpus is available.
+
+Run `cargo bench --bench indexing` for synthetic benchmarks. Set
+`PAK_BENCH_FILE` to a local PAK to include file-backed reads and a single
+in-memory edit. The benchmark never writes to the supplied file.
 
 ## License
 

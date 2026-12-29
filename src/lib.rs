@@ -39,9 +39,10 @@ pub use options::{
 pub use path::{PakPath, PakPathError, PathSeparator};
 pub use reader::{PakEntryReader, PakRange, PakReader};
 pub use writer::{
-    PakWriteEntry, PakWriter, WritePhase, WriteProgress, WriteReport, WriteWarning, to_bytes,
-    to_bytes_with_report, to_path_atomic, to_path_atomic_with_progress, to_seekable_writer,
-    to_writer,
+    PakWriteEntry, PakWriter, RepackReport, Reuse, WritePhase, WriteProgress, WriteReport,
+    WriteWarning, to_bytes, to_bytes_reusing, to_bytes_with_report, to_path_atomic,
+    to_path_atomic_reusing, to_path_atomic_reusing_with_progress, to_path_atomic_with_progress,
+    to_seekable_writer, to_writer, validate_entry_for_write,
 };
 
 /// Decode one complete PAK byte slice with default resource limits.

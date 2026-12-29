@@ -4,6 +4,7 @@ mod atomic;
 mod encode;
 mod plan;
 mod progress;
+mod reuse;
 
 use std::borrow::Cow;
 use std::io::{BufWriter, Cursor, Read, Seek, Write};
@@ -17,10 +18,15 @@ use crate::{
 };
 
 use plan::WritePlan;
+pub use plan::validate_entry_for_write;
 use progress::Progress;
 
 pub use atomic::{to_path_atomic, to_path_atomic_with_progress};
 pub use progress::{WritePhase, WriteProgress, WriteReport, WriteWarning};
+pub use reuse::{
+    RepackReport, Reuse, to_bytes_reusing, to_path_atomic_reusing,
+    to_path_atomic_reusing_with_progress,
+};
 
 /// One entry whose payload is supplied by a reader rather than an owned
 /// archive buffer.
@@ -124,7 +130,7 @@ impl<'a> PakWriter<'a> {
     }
 
     pub fn push_entry(&mut self, entry: PakWriteEntry<'a>) -> Result<usize> {
-        validate_entry_path(self.entries.len(), &entry.path)?;
+        validate_entry_path(self.entries.len(), entry.path())?;
         let index = self.entries.len();
         self.entries.push(entry);
         Ok(index)
@@ -137,7 +143,7 @@ impl<'a> PakWriter<'a> {
     /// Validate all metadata and wire-size constraints without mutating output.
     pub fn validate(&self) -> Result<()> {
         for (index, entry) in self.entries.iter().enumerate() {
-            plan::validate_wire_entry(index, &entry.path, entry.original_size)?;
+            validate_entry_for_write(index, entry.path(), entry.original_size)?;
         }
         Ok(())
     }
@@ -147,9 +153,22 @@ impl<'a> PakWriter<'a> {
     }
 
     pub fn write_seekable_with_progress<W, F>(
+        self,
+        writer: &mut W,
+        observer: F,
+    ) -> Result<WriteReport>
+    where
+        W: Write + Seek,
+        F: FnMut(&WriteProgress<'_>) -> ControlFlow<()>,
+    {
+        self.write_with_source(writer, observer, None)
+    }
+
+    fn write_with_source<W, F>(
         mut self,
         writer: &mut W,
         observer: F,
+        source: Option<&mut reuse::ZlibSource<'_>>,
     ) -> Result<WriteReport>
     where
         W: Write + Seek,
@@ -167,11 +186,12 @@ impl<'a> PakWriter<'a> {
                     plan.xctd_size_bound(),
                     self.options.compression_level,
                 )?;
-                encode::write_flat(&mut self, &mut plan, &mut wrapped, &mut progress)?;
+                encode::write_flat(&mut self, &mut plan, &mut wrapped, &mut progress, None)?;
                 wrapped.finish(self.xctd)?;
             }
             PakFormat::Flat { .. } => {
-                let length = encode::write_flat(&mut self, &mut plan, writer, &mut progress)?;
+                let length =
+                    encode::write_flat(&mut self, &mut plan, writer, &mut progress, source)?;
                 encode::patch_sizes(writer, start, length, &plan, &self)?;
                 writer.flush()?;
             }

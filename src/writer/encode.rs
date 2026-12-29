@@ -12,6 +12,7 @@ pub(super) fn write_flat<W: Write, F: FnMut(&WriteProgress<'_>) -> ControlFlow<(
     plan: &mut WritePlan,
     sink: &mut W,
     progress: &mut Progress<F>,
+    mut original: Option<&mut super::reuse::ZlibSource<'_>>,
 ) -> Result<u64> {
     let (profile, _) = writer.options.format.flat_layout();
     let mut output = WireWriter::new(sink, profile.xor_key());
@@ -25,10 +26,19 @@ pub(super) fn write_flat<W: Write, F: FnMut(&WriteProgress<'_>) -> ControlFlow<(
         match item.method {
             PakCompression::None => copy_entry(i, entry, &mut output, progress, &mut buffer)?,
             PakCompression::Zlib => {
-                let level = Compression::new(writer.options.compression_level.zlib_level());
-                let mut encoder = ZlibEncoder::new(&mut output, level);
-                copy_entry(i, entry, &mut encoder, progress, &mut buffer)?;
-                encoder.finish()?;
+                let stored = match original.as_deref_mut() {
+                    Some(source) => source.matching(i, entry, &mut buffer, progress)?,
+                    None => None,
+                };
+                if let Some(bytes) = stored {
+                    output.copy_encoded(bytes)?;
+                    progress.entry(i, entry, entry.original_size)?;
+                } else {
+                    let level = Compression::new(writer.options.compression_level.zlib_level());
+                    let mut encoder = ZlibEncoder::new(&mut output, level);
+                    copy_entry(i, entry, &mut encoder, progress, &mut buffer)?;
+                    encoder.finish()?;
+                }
                 let stored = output.position() - start;
                 item.stored = u32::try_from(stored).map_err(|_| PakError::LimitExceeded {
                     resource: "stored entry bytes",
@@ -139,8 +149,9 @@ fn copy_entry<W: Write, F: FnMut(&WriteProgress<'_>) -> ControlFlow<()>>(
 }
 
 fn read_source(source: &mut EntrySource<'_>, buf: &mut [u8]) -> io::Result<usize> {
-    let EntrySource::Stream(source) = source else {
-        unreachable!()
+    let source: &mut dyn Read = match source {
+        EntrySource::Bytes(bytes) => bytes,
+        EntrySource::Stream(reader) => reader.as_mut(),
     };
     loop {
         match source.read(buf) {
@@ -150,11 +161,15 @@ fn read_source(source: &mut EntrySource<'_>, buf: &mut [u8]) -> io::Result<usize
     }
 }
 
-fn write_alignment<W: Write>(output: &mut WireWriter<'_, W>, alignment: u16) -> Result<()> {
+pub(super) fn padding(position: u64, alignment: u16) -> u64 {
     let alignment = u64::from(alignment);
-    let padding = alignment - ((output.position() % alignment + 2) % alignment);
+    alignment - ((position % alignment + 2) % alignment)
+}
+
+fn write_alignment<W: Write>(output: &mut WireWriter<'_, W>, alignment: u16) -> Result<()> {
+    let padding = padding(output.position(), alignment);
     output.write_u16(padding as u16)?;
     output.write_all(&[0u8; 4096][..padding as usize])?;
-    debug_assert_eq!(output.position() % alignment, 0);
+    debug_assert_eq!(output.position() % u64::from(alignment), 0);
     Ok(())
 }

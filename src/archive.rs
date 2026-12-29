@@ -387,8 +387,8 @@ impl PakArchive {
     }
 }
 
-pub(crate) fn validate_entry_path(index: usize, path: &PakPath) -> Result<()> {
-    if path.is_empty() {
+pub(crate) fn validate_entry_path(index: usize, path: impl AsRef<[u8]>) -> Result<()> {
+    if path.as_ref().is_empty() {
         return Err(PakError::IncompatibleMetadata {
             entry: Some(index),
             message: "entry path cannot be empty",
