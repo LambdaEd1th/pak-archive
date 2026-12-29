@@ -462,13 +462,7 @@ impl PakArchive {
     /// The storage method the writer will use, or `None` for ZIP or a missing entry.
     pub fn entry_flat_compression(&self, index: usize) -> Option<PakCompression> {
         let entry = self.entry_at(index)?;
-        let PakFormat::Flat {
-            profile,
-            compression,
-        } = self.options.format
-        else {
-            return None;
-        };
+        let (profile, compression) = self.options.format.flat_layout()?;
         Some(profile.entry_compression(compression, entry.ps3_compression, entry.data.len() as u64))
     }
 
@@ -657,7 +651,7 @@ impl PakArchive {
 
         let mut changes = Vec::new();
         match format {
-            PakFormat::Flat { .. } => {
+            PakFormat::Flat { .. } | PakFormat::Xbox360Xctd => {
                 let mut retained = Vec::with_capacity(self.entries.len());
                 for (index, mut entry) in self.entries.drain(..).enumerate() {
                     if entry.kind != PakEntryKind::File {
@@ -734,7 +728,7 @@ fn validate_entry(format: PakFormat, index: usize, entry: &PakEntry) -> Result<(
         });
     }
     match format {
-        PakFormat::Flat { .. } => {
+        PakFormat::Flat { .. } | PakFormat::Xbox360Xctd => {
             if entry.kind != PakEntryKind::File {
                 return Err(PakError::IncompatibleMetadata {
                     entry: Some(index),

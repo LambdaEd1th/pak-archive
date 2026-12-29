@@ -18,9 +18,11 @@ use crate::options::{
     PakFormatHint, PakSourceInfo,
 };
 use crate::wire::{PAK_MAGIC, PC_MAGIC};
+use crate::xctd::{self, XctdReader};
 
 enum ReaderBackend<R> {
     Flat(R),
+    Xctd(Box<XctdReader<R>>),
     #[cfg(feature = "tv")]
     Tv(zip::ZipArchive<R>),
 }
@@ -80,37 +82,33 @@ impl<R: Read + Seek> PakReader<R> {
         let raw_magic = read_magic(&mut reader)?;
         reader.seek(SeekFrom::Start(0))?;
 
-        if is_zip_magic(raw_magic.to_le_bytes()) {
-            if matches!(
-                options.format_hint,
-                PakFormatHint::Exact(PakFormat::Flat { .. })
-            ) {
-                return Err(PakError::InvalidMagic {
-                    found: raw_magic.to_le_bytes(),
-                });
+        let magic = raw_magic.to_le_bytes();
+        let (backend, index) = match options.format_hint {
+            PakFormatHint::Auto | PakFormatHint::Exact(PakFormat::TvZip { .. })
+                if is_zip_magic(magic) =>
+            {
+                preflight_zip_directory(&mut reader, archive_len, options.limits)?;
+                return Self::from_tv(reader, archive_len, options);
             }
-            preflight_zip_directory(&mut reader, archive_len, options.limits)?;
-            return Self::from_tv(reader, archive_len, options);
-        }
-        if matches!(
-            options.format_hint,
-            PakFormatHint::Exact(PakFormat::TvZip { .. })
-        ) {
-            return Err(PakError::InvalidMagic {
-                found: raw_magic.to_le_bytes(),
-            });
-        }
-        if raw_magic != PAK_MAGIC && raw_magic != PC_MAGIC {
-            return Err(PakError::InvalidMagic {
-                found: raw_magic.to_le_bytes(),
-            });
-        }
-
-        let index = flat::index(&mut reader, archive_len, raw_magic, options)?;
-        let profile = match index.source.format {
-            PakFormat::Flat { profile, .. } => profile,
-            PakFormat::TvZip { .. } => unreachable!("flat index returned ZIP format"),
+            PakFormatHint::Auto | PakFormatHint::Exact(PakFormat::Xbox360Xctd)
+                if magic == xctd::MAGIC =>
+            {
+                let mut wrapped = Box::new(XctdReader::new(reader, archive_len, options)?);
+                let len = wrapped.len();
+                let mut index = flat::index_xctd(&mut wrapped, len, options)?;
+                index.source.format = PakFormat::Xbox360Xctd;
+                index.source.xctd = Some(wrapped.metadata());
+                (ReaderBackend::Xctd(wrapped), index)
+            }
+            PakFormatHint::Auto | PakFormatHint::Exact(PakFormat::Flat { .. })
+                if matches!(raw_magic, PAK_MAGIC | PC_MAGIC) =>
+            {
+                let index = flat::index(&mut reader, archive_len, raw_magic, options)?;
+                (ReaderBackend::Flat(reader), index)
+            }
+            _ => return Err(PakError::InvalidMagic { found: magic }),
         };
+        let (profile, _) = index.source.format.flat_layout().expect("flat index");
         let entries: Vec<IndexedEntry> = index
             .entries
             .into_iter()
@@ -118,7 +116,7 @@ impl<R: Read + Seek> PakReader<R> {
             .collect();
         let path_index = build_path_index(&entries)?;
         Ok(Self {
-            backend: ReaderBackend::Flat(reader),
+            backend,
             archive_len,
             source: index.source,
             zip_comment: Vec::new(),
@@ -191,6 +189,14 @@ impl<R: Read + Seek> PakReader<R> {
         let expected_size = entry.info.original_size;
         let stored_size = entry.info.stored_size;
         let backend = match (&mut self.backend, entry.location) {
+            (ReaderBackend::Xctd(reader), EntryLocation::Flat { payload_offset, .. }) => {
+                EntryReaderBackend::Xctd(StoredReader::new(
+                    reader.as_mut(),
+                    payload_offset,
+                    stored_size,
+                    None,
+                )?)
+            }
             (
                 ReaderBackend::Flat(reader),
                 EntryLocation::Flat {
@@ -210,7 +216,7 @@ impl<R: Read + Seek> PakReader<R> {
                 EntryReaderBackend::Zip(archive.by_index(zip_index)?)
             }
             #[cfg(feature = "tv")]
-            (ReaderBackend::Flat(_), EntryLocation::Tv { .. })
+            (ReaderBackend::Flat(_) | ReaderBackend::Xctd(_), EntryLocation::Tv { .. })
             | (ReaderBackend::Tv(_), EntryLocation::Flat { .. }) => {
                 unreachable!("reader backend and entry location diverged")
             }
@@ -292,6 +298,7 @@ impl<R: Read + Seek> PakReader<R> {
     pub fn into_inner(self) -> R {
         match self.backend {
             ReaderBackend::Flat(reader) => reader,
+            ReaderBackend::Xctd(reader) => reader.into_inner(),
             #[cfg(feature = "tv")]
             ReaderBackend::Tv(archive) => archive.into_inner(),
         }
@@ -414,6 +421,7 @@ impl<R: Read + Seek> PakReader<R> {
             },
             path_separator: separator,
             directory_layout: None,
+            xctd: None,
         };
         let path_index = build_path_index(&entries)?;
         Ok(Self {
@@ -475,6 +483,9 @@ impl PakIndex {
         let raw_magic = read_magic(&mut reader)?;
         reader.seek(SeekFrom::Start(0))?;
         let backend = match self.source.format {
+            PakFormat::Xbox360Xctd => {
+                ReaderBackend::Xctd(Box::new(XctdReader::new(reader, length, self.options)?))
+            }
             PakFormat::Flat { profile, .. } => {
                 let expected = if profile == FlatProfile::PcXor {
                     PC_MAGIC
@@ -687,6 +698,7 @@ fn flat_indexed_entry(entry: FlatEntry, profile: FlatProfile) -> IndexedEntry {
 
 enum EntryReaderBackend<'a, R: Read + Seek> {
     Stored(StoredReader<'a, R>),
+    Xctd(StoredReader<'a, XctdReader<R>>),
     Zlib(ZlibDecoder<StoredReader<'a, R>>),
     #[cfg(feature = "tv")]
     Zip(zip::read::ZipFile<'a, R>),
@@ -728,6 +740,7 @@ impl<R: Read + Seek> PakEntryReader<'_, R> {
     fn read_backend(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         match &mut self.backend {
             EntryReaderBackend::Stored(reader) => reader.read(buffer),
+            EntryReaderBackend::Xctd(reader) => reader.read(buffer),
             EntryReaderBackend::Zlib(reader) => reader.read(buffer),
             #[cfg(feature = "tv")]
             EntryReaderBackend::Zip(reader) => reader.read(buffer),

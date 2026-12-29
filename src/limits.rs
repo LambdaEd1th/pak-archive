@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecodeLimits {
+    /// Bounds both the supplied file and the expanded inner PAK for XCTD.
     pub max_archive_bytes: u64,
     pub max_entries: usize,
     /// Maximum byte span occupied by the flat directory table.

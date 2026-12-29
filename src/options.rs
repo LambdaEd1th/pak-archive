@@ -15,15 +15,26 @@ pub enum FlatProfile {
     PcXor,
     /// Canonical, unobfuscated PopCap/Twinning stream.
     Plain,
-    /// Unobfuscated stream with an eight-byte-aligned prefix before each payload.
+    /// Aligned stream. PvZ stores raw PTX payloads on 4 KiB boundaries.
     Xbox360,
     /// PvZ on PlayStation 3. Aligned payloads with a per-file compression marker.
     Ps3,
 }
 
 impl FlatProfile {
-    pub(crate) const fn aligned(self) -> bool {
-        matches!(self, Self::Xbox360 | Self::Ps3)
+    pub(crate) fn alignment(self, compression: PakCompression, path: &[u8]) -> Option<u16> {
+        match self {
+            Self::Xbox360
+                if compression == PakCompression::None
+                    && path
+                        .last_chunk::<4>()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case(b".ptx")) =>
+            {
+                Some(4096)
+            }
+            Self::Xbox360 | Self::Ps3 => Some(8),
+            Self::PcXor | Self::Plain => None,
+        }
     }
 
     pub(crate) fn entry_compression(
@@ -70,6 +81,9 @@ pub enum PakFormat {
         profile: FlatProfile,
         compression: PakCompression,
     },
+    /// Xbox 360 PvZ PAK wrapped in independently seekable XCTD/LZX groups.
+    /// Entries in the inner directory are always stored raw.
+    Xbox360Xctd,
     TvZip {
         compression: ZipCompression,
     },
@@ -94,6 +108,21 @@ impl PakFormat {
         Self::Flat {
             profile: FlatProfile::Xbox360,
             compression,
+        }
+    }
+
+    pub const fn xbox360_xctd() -> Self {
+        Self::Xbox360Xctd
+    }
+
+    pub(crate) const fn flat_layout(self) -> Option<(FlatProfile, PakCompression)> {
+        match self {
+            Self::Flat {
+                profile,
+                compression,
+            } => Some((profile, compression)),
+            Self::Xbox360Xctd => Some((FlatProfile::Xbox360, PakCompression::None)),
+            Self::TvZip { .. } => None,
         }
     }
 
@@ -124,7 +153,8 @@ pub enum PathSeparator {
     Backslash,
 }
 
-/// Compression effort shared by zlib and ZIP-deflate writers.
+/// Compression effort for zlib, ZIP-deflate and Xbox 360 XCTD writers.
+/// XCTD uses literal-only LZX for Fast and optimal parsing otherwise.
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
@@ -179,6 +209,14 @@ pub enum PakDirectoryLayout {
     Ps3PerEntry,
 }
 
+/// Opaque header fields retained when rewriting an Xbox 360 XCTD source.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct XctdMetadata {
+    pub header_word: [u8; 4],
+    pub config_high: u8,
+}
+
 /// Wire properties detected while decoding.
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -186,6 +224,8 @@ pub struct PakSourceInfo {
     pub format: PakFormat,
     pub path_separator: PathSeparator,
     pub directory_layout: Option<PakDirectoryLayout>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub xctd: Option<XctdMetadata>,
 }
 
 /// Optional caller knowledge used to avoid heuristic format detection.

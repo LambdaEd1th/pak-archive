@@ -10,7 +10,7 @@ use pak_archive::{
 
 fuzz_target!(|data: &[u8]| {
     let (selector, payload) = data.split_first().map_or((0, data), |(head, tail)| (*head, tail));
-    let format_hint = match selector % 8 {
+    let format_hint = match selector % 9 {
         0 => PakFormatHint::Auto,
         1 => PakFormatHint::Exact(PakFormat::pc(PakCompression::None)),
         2 => PakFormatHint::Exact(PakFormat::pc(PakCompression::Zlib)),
@@ -18,7 +18,8 @@ fuzz_target!(|data: &[u8]| {
         4 => PakFormatHint::Exact(PakFormat::plain(PakCompression::Zlib)),
         5 => PakFormatHint::Exact(PakFormat::xbox360(PakCompression::None)),
         6 => PakFormatHint::Exact(PakFormat::xbox360(PakCompression::Zlib)),
-        _ => PakFormatHint::Exact(PakFormat::ps3(PakCompression::Zlib)),
+        7 => PakFormatHint::Exact(PakFormat::ps3(PakCompression::Zlib)),
+        _ => PakFormatHint::Exact(PakFormat::xbox360_xctd()),
     };
     let options = DecodeOptions {
         limits: DecodeLimits {

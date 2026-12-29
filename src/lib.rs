@@ -1,9 +1,9 @@
 //! Pure Rust indexed reader and canonical writer for PopCap PAK archives.
 //!
 //! The crate supports XOR-obfuscated PC archives, canonical plain archives,
-//! aligned Xbox 360 and PS3 PvZ archives, and (with the default `tv` feature) ZIP-backed
-//! TV archives. [`PakReader`] indexes seekable inputs and materializes only the
-//! entry being read. [`PakWriter`] accepts independent `Read` sources so large
+//! aligned Xbox 360 (including XCTD/LZX) and PS3 PvZ archives, and ZIP-backed
+//! TV archives (default feature). [`PakReader`] indexes seekable inputs and
+//! decodes XCTD groups on demand. [`PakWriter`] accepts independent `Read` sources so large
 //! archives can also be created without owning every payload. Flat writers emit Twinning's canonical
 //! `stored_size`, `original_size`, `time` directory order while the compatible
 //! decoder can also read the historical Toolkit order.
@@ -19,6 +19,7 @@ mod path;
 mod reader;
 mod wire;
 mod writer;
+mod xctd;
 
 use std::io::{Cursor, Read, Seek};
 

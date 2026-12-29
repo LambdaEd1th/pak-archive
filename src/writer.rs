@@ -14,10 +14,12 @@ use flate2::write::ZlibEncoder;
 use crate::archive::{PakArchive, PakEntry, PakEntryKind, PakTimestamp, ZipEntryMetadata};
 use crate::error::{PakError, Result};
 use crate::options::{
-    EncodeOptions, FlatProfile, PakCompression, PakDirectoryLayout, PakFormat, ZipCompression,
+    EncodeOptions, FlatProfile, PakCompression, PakDirectoryLayout, PakFormat, XctdMetadata,
+    ZipCompression,
 };
 use crate::path::PakPath;
 use crate::wire::{PAK_MAGIC, PAK_VERSION, PC_XOR_KEY};
+use crate::xctd::XctdWriter;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -167,6 +169,7 @@ impl<'a> PakWriteEntry<'a> {
 /// Streaming archive plan. Entry sources are consumed exactly once.
 pub struct PakWriter<'a> {
     options: EncodeOptions,
+    xctd: XctdMetadata,
     zip_comment: Vec<u8>,
     entries: Vec<PakWriteEntry<'a>>,
     warnings: Vec<WriteWarning>,
@@ -176,6 +179,7 @@ impl<'a> PakWriter<'a> {
     pub fn new(options: EncodeOptions) -> Self {
         Self {
             options,
+            xctd: XctdMetadata::default(),
             zip_comment: Vec::new(),
             entries: Vec::new(),
             warnings: Vec::new(),
@@ -191,6 +195,10 @@ impl<'a> PakWriter<'a> {
         }
         Self {
             options: archive.options(),
+            xctd: archive
+                .source_info()
+                .and_then(|source| source.xctd)
+                .unwrap_or_default(),
             zip_comment: archive.zip_comment().to_vec(),
             entries: archive
                 .entries()
@@ -286,6 +294,17 @@ impl<'a> PakWriter<'a> {
         )?;
         let start = writer.stream_position()?;
         let input_bytes = match self.options.format {
+            PakFormat::Xbox360Xctd => {
+                // The first group shares space with the final group table.
+                // Bound its size assuming the longest path and full PTX padding.
+                let bound = total_input_size.saturating_add(9).saturating_add(
+                    (self.entries.len() as u64).saturating_mul(14 + 255 + 2 + 4096),
+                );
+                let mut wrapped = XctdWriter::new(writer, bound, self.options.compression_level)?;
+                let input = write_flat(&mut self, &mut wrapped, total_input_size, &mut observer)?;
+                wrapped.finish(self.xctd)?;
+                input
+            }
             PakFormat::Flat { .. } => {
                 write_flat(&mut self, writer, total_input_size, &mut observer)?
             }
@@ -405,13 +424,7 @@ where
     W: Write + Seek,
     F: FnMut(&WriteProgress<'_>) -> ControlFlow<()>,
 {
-    let PakFormat::Flat {
-        profile,
-        compression: default_compression,
-    } = archive.options.format
-    else {
-        unreachable!("flat writer called for ZIP format")
-    };
+    let (profile, default_compression) = archive.options.format.flat_layout().expect("flat writer");
     let base = writer.stream_position()?;
     let mut output = WireWriter::new(writer, base, profile == FlatProfile::PcXor);
     output.write_u32(PAK_MAGIC)?;
@@ -437,7 +450,13 @@ where
             entry.ps3_compression,
             entry.original_size,
         );
-        output.write_u32(0)?; // Patched after streaming the payload.
+        // Only zlib sizes require a backwards seek. This also lets XCTD
+        // consume the complete raw inner stream in a single pass.
+        output.write_u32(if method == PakCompression::None {
+            entry.original_size as u32
+        } else {
+            0
+        })?;
         if method == PakCompression::Zlib {
             output.write_u32(entry.original_size as u32)?;
         } else if profile == FlatProfile::Ps3 {
@@ -465,8 +484,8 @@ where
         .zip(&mut size_patches)
         .enumerate()
     {
-        if profile.aligned() {
-            write_alignment(&mut output)?;
+        if let Some(alignment) = profile.alignment(patch.method, entry.path.as_bytes()) {
+            write_alignment(&mut output, alignment)?;
         }
         let payload_start = output.logical_position()?;
         match patch.method {
@@ -509,12 +528,20 @@ where
         })?;
     }
 
-    let archive_end = output.absolute_position()?;
-    for patch in size_patches {
-        output.seek_logical(patch.offset)?;
-        output.write_u32(patch.stored)?;
+    if size_patches
+        .iter()
+        .any(|p| p.method == PakCompression::Zlib)
+    {
+        let archive_end = output.absolute_position()?;
+        for patch in size_patches
+            .iter()
+            .filter(|p| p.method == PakCompression::Zlib)
+        {
+            output.seek_logical(patch.offset)?;
+            output.write_u32(patch.stored)?;
+        }
+        output.seek_absolute(archive_end)?;
     }
-    output.seek_absolute(archive_end)?;
     output.flush()?;
     Ok(total_input_bytes)
 }
@@ -1120,7 +1147,7 @@ fn validate_write_entry(format: PakFormat, index: usize, entry: &PakWriteEntry<'
         });
     }
     match format {
-        PakFormat::Flat { .. } => {
+        PakFormat::Flat { .. } | PakFormat::Xbox360Xctd => {
             if entry.kind != PakEntryKind::File {
                 return Err(PakError::IncompatibleMetadata {
                     entry: Some(index),
@@ -1153,7 +1180,7 @@ fn validate_wire_entry(
 ) -> Result<()> {
     let path = entry.path.normalized(options.path_separator);
     match options.format {
-        PakFormat::Flat { .. } => {
+        PakFormat::Flat { .. } | PakFormat::Xbox360Xctd => {
             if path.len() > u8::MAX as usize {
                 return Err(PakError::invalid(
                     "entry path",
@@ -1215,16 +1242,12 @@ fn validate_wire_entry(
     Ok(())
 }
 
-fn write_alignment<W: Write + Seek>(output: &mut WireWriter<'_, W>) -> Result<()> {
-    let remainder = output.logical_position()? % 8;
-    let padding = if remainder <= 5 {
-        6 - remainder
-    } else {
-        14 - remainder
-    };
+fn write_alignment<W: Write + Seek>(output: &mut WireWriter<'_, W>, alignment: u16) -> Result<()> {
+    let alignment = u64::from(alignment);
+    let padding = alignment - ((output.logical_position()? % alignment + 2) % alignment);
     output.write_u16(padding as u16)?;
-    output.write_all(&[0_u8; 8][..padding as usize])?;
-    debug_assert_eq!(output.logical_position()? % 8, 0);
+    output.write_all(&[0_u8; 4096][..padding as usize])?;
+    debug_assert_eq!(output.logical_position()? % alignment, 0);
     Ok(())
 }
 

@@ -15,7 +15,7 @@ pak-archive = { git = "https://github.com/LambdaEd1th/pak-archive" }
 
 - PC flat archives XOR-obfuscated byte-for-byte with `0xF7`;
 - canonical unobfuscated PopCap/Twinning flat archives;
-- Xbox 360 flat archives with length-prefixed eight-byte payload alignment;
+- Xbox 360 flat archives and standalone PvZ PAKs with an XCTD/LZX wrapper;
 - PS3 Plants vs. Zombies archives with raw and zlib files in the same PAK;
 - TV ZIP containers through the default `tv` feature;
 - uncompressed and zlib-compressed flat payloads;
@@ -144,9 +144,40 @@ archives. Compatible decoding records the observed layout through
 `PakArchive::source_info()`; every flat writer still emits canonical Twinning
 order and reports that normalization in `WriteReport::warnings`.
 
+## Xbox 360 Plants vs. Zombies
+
+Open standalone PAKs with the regular reader. Xbox 360 PvZ uses either
+`PakFormat::xbox360(PakCompression::None)` or `PakFormat::xbox360_xctd()`.
+This crate does not mount LIVE packages. An empty unwrapped PAK has no
+platform marker and auto-detects as plain. Use an exact hint if necessary.
+
+The inner directory stores one size per entry. Writers align raw `.ptx`
+payloads to 4 KiB and other files to 8 bytes. Readers also accept older
+8-byte-aligned textures. Use `PathSeparator::Backslash` when creating a
+game archive. The separate Xbox 360 zlib format is unchanged.
+
+XCTD uses a 32-bit group length table, 128 KiB physical groups, and a
+128 KiB LZX window. The reader caches one group and one decoded frame.
+`DecodeLimits::max_archive_bytes` applies to both physical and expanded
+lengths. The writer streams the inner PAK, rebuilds the table and preserves
+the source's opaque header fields. Recompression can change the file size.
+`CompressionLevel::Fast` uses literal-only LZX. Default and Best use the
+optimal parser. Both modes can store incompressible groups raw.
+
+```rust
+use pak_archive::{MetadataConversion, PakCompression, PakFormat, from_bytes, to_bytes};
+
+let mut pak = from_bytes(&std::fs::read("main.pak")?)?;
+pak.set_format(PakFormat::xbox360(PakCompression::None), MetadataConversion::RejectLossy)?;
+let unpacked = to_bytes(&pak)?;
+pak.set_format(PakFormat::xbox360_xctd(), MetadataConversion::RejectLossy)?;
+let wrapped = to_bytes(&pak)?;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
 ## PS3 Plants vs. Zombies
 
-PS3 uses the same little-endian header and payload alignment as Xbox 360.
+PS3 uses a little-endian header and eight-byte payload alignment.
 Each directory entry contains the stored size followed by the decoded size
 or zero for a raw file. The reader counts raw files at their full length
 when applying limits. Only the high bit ends the PS3 directory. The writer

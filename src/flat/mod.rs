@@ -53,8 +53,28 @@ impl Candidate {
             format: self.format(),
             path_separator: PathSeparator::Preserve,
             directory_layout: Some(self.layout),
+            xctd: None,
         }
     }
+}
+
+// The wrapper determines the inner dialect. Parse once, since walking the
+// alignment prefixes can itself require decoding most of the LZX groups.
+pub(crate) fn index_xctd<R: Read + Seek>(
+    reader: &mut R,
+    archive_len: u64,
+    options: DecodeOptions,
+) -> Result<FlatIndex> {
+    parse_candidate(
+        reader,
+        archive_len,
+        Candidate {
+            profile: FlatProfile::Xbox360,
+            compression: PakCompression::None,
+            layout: PakDirectoryLayout::Uncompressed,
+        },
+        options,
+    )
 }
 
 pub(crate) fn index<R: Read + Seek>(
@@ -190,7 +210,9 @@ fn probe_candidate<R: Read + Seek>(
             total_path_bytes,
             options.limits.max_total_path_bytes,
         )?;
-        cursor.skip(path_length as u64, "entry path")?;
+        let mut path = [0; u8::MAX as usize];
+        let path = &mut path[..path_length];
+        cursor.read_exact(path, "entry path")?;
         let size = cursor.entry_sizes(candidate.layout)?;
         let _time = cursor.u64("entry time")?;
         enforce_entry_limits(
@@ -205,7 +227,7 @@ fn probe_candidate<R: Read + Seek>(
                 context: "candidate entry sizes",
                 requested: sizes.len() as u64 + 1,
             })?;
-        sizes.push(size);
+        sizes.push((size, candidate.profile.alignment(size.compression, path)));
     }
     enforce_limit(
         "directory bytes",
@@ -213,9 +235,9 @@ fn probe_candidate<R: Read + Seek>(
         options.limits.max_directory_bytes,
     )?;
 
-    for size in &sizes {
+    for (size, alignment) in &sizes {
         let offset = cursor.skip_payload(
-            candidate.profile,
+            *alignment,
             options.validation,
             size.stored as u64,
             size.compression,
@@ -244,7 +266,7 @@ fn probe_candidate<R: Read + Seek>(
 fn candidates(raw_magic: u32, options: DecodeOptions) -> Result<Vec<Candidate>> {
     let mut output = Vec::new();
     match options.format_hint {
-        PakFormatHint::Exact(PakFormat::TvZip { .. }) => {
+        PakFormatHint::Exact(PakFormat::TvZip { .. } | PakFormat::Xbox360Xctd) => {
             return Err(PakError::InvalidMagic {
                 found: raw_magic.to_le_bytes(),
             });
@@ -417,11 +439,14 @@ fn parse_candidate<R: Read + Seek>(
     )?;
 
     for entry in &mut entries {
+        let method = entry.info.flat_compression.expect("flat entry");
         entry.payload_offset = cursor.skip_payload(
-            candidate.profile,
+            candidate
+                .profile
+                .alignment(method, entry.info.path.as_bytes()),
             options.validation,
             entry.info.stored_size,
-            entry.info.flat_compression.expect("flat entry"),
+            method,
         )?;
     }
     let final_position = cursor.position()?;
@@ -450,14 +475,15 @@ fn parse_candidate<R: Read + Seek>(
 fn read_alignment<R: Read + Seek>(
     cursor: &mut WireCursor<'_, R>,
     validation: ValidationMode,
+    alignment: u16,
 ) -> Result<()> {
     let prefix_offset = cursor.position()?;
     let padding = cursor.u16("payload alignment length")? as usize;
-    if validation == ValidationMode::Strict && !(1..=8).contains(&padding) {
+    if validation == ValidationMode::Strict && !(1..=usize::from(alignment)).contains(&padding) {
         return Err(PakError::invalid(
             "flat payload alignment",
             prefix_offset,
-            format!("padding length {padding} is outside 1..=8"),
+            format!("padding length {padding} is outside 1..={alignment}"),
         ));
     }
     let padding_is_zero = cursor.consume_and_check_zero(padding, "payload alignment")?;
@@ -469,11 +495,17 @@ fn read_alignment<R: Read + Seek>(
         ));
     }
     let position = cursor.position()?;
-    if position % 8 != 0 {
+    // Older Xbox writers also gave PTX entries ordinary 8-byte alignment.
+    let boundary = if padding <= 8 || validation == ValidationMode::Permissive {
+        8
+    } else {
+        u64::from(alignment)
+    };
+    if !position.is_multiple_of(boundary) {
         return Err(PakError::invalid(
             "flat payload alignment",
             position,
-            "payload does not begin on an eight-byte boundary",
+            format!("payload does not begin on a {boundary}-byte boundary"),
         ));
     }
     Ok(())
@@ -672,8 +704,10 @@ impl<'a, R: Read + Seek> WireCursor<'a, R> {
         let offset = self.position()?;
         let marker = self.u8("directory marker")?;
         match marker {
-            // The PS3 reader tests the sign bit only. Writers emit 00 and 80.
-            flags if profile == FlatProfile::Ps3 => Ok(flags & 0x80 == 0),
+            // Console readers test the sign bit only. Writers emit 00 and 80.
+            flags if matches!(profile, FlatProfile::Ps3 | FlatProfile::Xbox360) => {
+                Ok(flags & 0x80 == 0)
+            }
             0 => Ok(true),
             0x80 => Ok(false),
             _ => Err(PakError::InvalidMarker { offset, marker }),
@@ -706,13 +740,13 @@ impl<'a, R: Read + Seek> WireCursor<'a, R> {
 
     fn skip_payload(
         &mut self,
-        profile: FlatProfile,
+        alignment: Option<u16>,
         validation: ValidationMode,
         stored: u64,
         compression: PakCompression,
     ) -> Result<u64> {
-        if profile.aligned() {
-            read_alignment(self, validation)?;
+        if let Some(alignment) = alignment {
+            read_alignment(self, validation, alignment)?;
         }
         let offset = self.position()?;
         if compression == PakCompression::Zlib {
@@ -783,17 +817,9 @@ impl<'a, R: Read + Seek> WireCursor<'a, R> {
         Ok(())
     }
 
-    fn skip(&mut self, length: u64, context: &'static str) -> Result<()> {
-        let position = self.position()?;
-        let end = position
-            .checked_add(length)
-            .ok_or(PakError::IntegerOverflow { context })?;
-        self.seek(end, context)
-    }
-
     fn consume_and_check_zero(&mut self, mut length: usize, context: &'static str) -> Result<bool> {
         let mut all_zero = true;
-        let mut buffer = [0_u8; 64];
+        let mut buffer = [0_u8; 4096];
         while length != 0 {
             let chunk = length.min(buffer.len());
             self.read_exact(&mut buffer[..chunk], context)?;
