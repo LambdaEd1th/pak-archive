@@ -1,0 +1,274 @@
+//! Indexed access and container selection.
+
+mod entry;
+mod range;
+
+use std::io::{Read, Seek, SeekFrom};
+
+use flate2::read::ZlibDecoder;
+
+use crate::error::{PakError, Result};
+use crate::flat::{self, StoredReader};
+use crate::wire::{PAK_MAGIC, PC_MAGIC};
+use crate::xctd::{self, XctdReader};
+use crate::{
+    CompressionLevel, DecodeOptions, EncodeOptions, PakCompression, PakFormat, PakFormatHint,
+    PakSourceInfo,
+};
+use crate::{PakArchive, PakEntry, PakEntryInfo, PakIndex};
+use entry::EntryReaderBackend;
+pub use entry::PakEntryReader;
+pub use range::PakRange;
+
+enum ReaderBackend<R> {
+    Flat(R),
+    Xctd(Box<XctdReader<R>>),
+}
+
+/// A directory plus an independent file position and decoder state.
+pub struct PakReader<R> {
+    backend: ReaderBackend<R>,
+    index: PakIndex,
+}
+
+impl<R: Read + Seek> PakReader<R> {
+    pub fn new(reader: R) -> Result<Self> {
+        Self::with_options(reader, DecodeOptions::default())
+    }
+
+    pub fn with_options(mut reader: R, options: DecodeOptions) -> Result<Self> {
+        let archive_len = reader.seek(SeekFrom::End(0))?;
+        crate::limits::enforce_limit(
+            "archive bytes",
+            archive_len,
+            options.limits.max_archive_bytes,
+        )?;
+        reader.seek(SeekFrom::Start(0))?;
+        let raw_magic = read_magic(&mut reader)?;
+        reader.seek(SeekFrom::Start(0))?;
+
+        let magic = raw_magic.to_le_bytes();
+        let (backend, index) = match options.format_hint {
+            PakFormatHint::Auto | PakFormatHint::Exact(PakFormat::Xbox360Xctd)
+                if magic == xctd::MAGIC =>
+            {
+                let mut wrapped = Box::new(XctdReader::new(reader, archive_len, options)?);
+                let len = wrapped.len();
+                let mut index = flat::index_xctd(&mut wrapped, len, options)?;
+                index.source.format = PakFormat::Xbox360Xctd;
+                index.source.xctd = Some(wrapped.metadata());
+                (ReaderBackend::Xctd(wrapped), index)
+            }
+            PakFormatHint::Auto | PakFormatHint::Exact(PakFormat::Flat { .. })
+                if matches!(raw_magic, PAK_MAGIC | PC_MAGIC) =>
+            {
+                let index = flat::index(&mut reader, archive_len, raw_magic, options)?;
+                (ReaderBackend::Flat(reader), index)
+            }
+            _ => return Err(PakError::InvalidMagic { found: magic }),
+        };
+        Ok(Self {
+            backend,
+            index: PakIndex::new(archive_len, index, options)?,
+        })
+    }
+
+    pub fn source_info(&self) -> PakSourceInfo {
+        self.index.source_info()
+    }
+
+    pub fn index_snapshot(&self) -> PakIndex {
+        self.index.clone()
+    }
+
+    pub fn entries(&self) -> impl ExactSizeIterator<Item = &PakEntryInfo> {
+        self.index.entries()
+    }
+
+    pub fn entry_info(&self, index: usize) -> Option<&PakEntryInfo> {
+        self.index.entry_info(index)
+    }
+
+    pub fn find_entry(&self, path: impl AsRef<[u8]>) -> Option<usize> {
+        self.index.find_entry(path)
+    }
+
+    pub fn entries_by_path<'a>(
+        &'a self,
+        path: &'a [u8],
+    ) -> impl Iterator<Item = (usize, &'a PakEntryInfo)> + 'a {
+        self.index.entries_by_path(path)
+    }
+
+    /// Open one payload without materializing other archive entries.
+    ///
+    /// Reading through EOF validates the declared uncompressed length. Use
+    /// [`Self::read_entry`] when exact compressed-input consumption must also
+    /// be reported as a [`PakError`].
+    pub fn open_entry(&mut self, index: usize) -> Result<PakEntryReader<'_, R>> {
+        let entry = self
+            .index
+            .entries
+            .get(index)
+            .ok_or(PakError::InvalidEntryIndex {
+                index,
+                entries: self.index.entries.len(),
+            })?;
+        let expected_size = entry.info.original_size;
+        let stored_size = entry.info.stored_size;
+        let payload_offset = entry.payload_offset;
+        let backend = match &mut self.backend {
+            ReaderBackend::Xctd(reader) => EntryReaderBackend::Xctd(StoredReader::new(
+                reader.as_mut(),
+                payload_offset,
+                stored_size,
+                None,
+            )?),
+            ReaderBackend::Flat(reader) => {
+                let (profile, _) = self.index.source_info().format.flat_layout();
+                let stored =
+                    StoredReader::new(reader, payload_offset, stored_size, profile.xor_key())?;
+                match entry.info.flat_compression {
+                    PakCompression::None => EntryReaderBackend::Stored(stored),
+                    PakCompression::Zlib => EntryReaderBackend::Zlib(ZlibDecoder::new(stored)),
+                }
+            }
+        };
+        Ok(PakEntryReader {
+            index,
+            backend,
+            remaining_output: expected_size,
+            stored_size,
+            validated: false,
+        })
+    }
+
+    pub fn read_entry(&mut self, index: usize) -> Result<Vec<u8>> {
+        let expected = self
+            .entry_info(index)
+            .ok_or(PakError::InvalidEntryIndex {
+                index,
+                entries: self.index.entries.len(),
+            })?
+            .original_size;
+        let expected_usize = usize::try_from(expected).map_err(|_| PakError::AllocationFailed {
+            context: "entry output",
+            requested: expected,
+        })?;
+        let mut output = Vec::new();
+        output
+            .try_reserve_exact(expected_usize)
+            .map_err(|_| PakError::AllocationFailed {
+                context: "entry output",
+                requested: expected,
+            })?;
+        self.open_entry(index)?
+            .read_to_end(&mut output)
+            .map_err(|source| PakError::EntryIo { index, source })?;
+        if output.len() != expected_usize {
+            return Err(PakError::invalid(
+                "entry payload",
+                0,
+                format!(
+                    "entry {index} decoded to {} bytes; expected {expected_usize}",
+                    output.len()
+                ),
+            ));
+        }
+        Ok(output)
+    }
+
+    pub fn read_archive(&mut self) -> Result<PakArchive> {
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(self.index.entries.len())
+            .map_err(|_| {
+                PakError::allocation::<PakEntry>("archive entries", self.index.entries.len())
+            })?;
+        for index in 0..self.index.entries.len() {
+            let info = self.index.entries[index].info.clone();
+            let data = self.read_entry(index)?;
+            entries.push(PakEntry::decoded(
+                info,
+                self.index.source_info().format,
+                data,
+            ));
+        }
+        PakArchive::decoded(
+            EncodeOptions {
+                format: self.index.source_info().format,
+                path_separator: self.index.source_info().path_separator,
+                compression_level: CompressionLevel::Default,
+            },
+            self.index.source_info(),
+            entries,
+        )
+    }
+
+    pub fn into_archive(mut self) -> Result<PakArchive> {
+        self.read_archive()
+    }
+
+    pub fn into_inner(self) -> R {
+        match self.backend {
+            ReaderBackend::Flat(reader) => reader,
+            ReaderBackend::Xctd(reader) => reader.into_inner(),
+        }
+    }
+
+    pub fn options(&self) -> DecodeOptions {
+        self.index.options
+    }
+}
+
+impl PakIndex {
+    /// Attach this index to another handle of the same archive. Length and
+    /// container magic are checked before the cached offsets are trusted.
+    pub fn attach<R: Read + Seek>(&self, mut reader: R) -> Result<PakReader<R>> {
+        let length = reader.seek(SeekFrom::End(0))?;
+        if length != self.archive_len {
+            return Err(PakError::invalid(
+                "indexed archive length",
+                length,
+                format!("expected {} bytes", self.archive_len),
+            ));
+        }
+        reader.seek(SeekFrom::Start(0))?;
+        let raw_magic = read_magic(&mut reader)?;
+        reader.seek(SeekFrom::Start(0))?;
+        let backend = match self.source_info().format {
+            PakFormat::Xbox360Xctd => {
+                ReaderBackend::Xctd(Box::new(XctdReader::new(reader, length, self.options)?))
+            }
+            PakFormat::Flat { profile, .. } => {
+                let expected = profile.magic();
+                if raw_magic != expected {
+                    return Err(PakError::InvalidMagic {
+                        found: raw_magic.to_le_bytes(),
+                    });
+                }
+                ReaderBackend::Flat(reader)
+            }
+        };
+        Ok(PakReader {
+            backend,
+            index: self.clone(),
+        })
+    }
+}
+
+fn read_magic(reader: &mut impl Read) -> Result<u32> {
+    let mut bytes = [0_u8; 4];
+    let mut read = 0;
+    while read < bytes.len() {
+        let count = reader.read(&mut bytes[read..])?;
+        if count == 0 {
+            break;
+        }
+        read += count;
+    }
+    if read < bytes.len() {
+        return Err(PakError::InvalidMagic { found: bytes });
+    }
+    Ok(u32::from_le_bytes(bytes))
+}

@@ -1,4 +1,176 @@
+//! Length-checked primitives for the PAK wire format.
+
+use crate::{PakError, Result};
+use std::io::{Read, Seek, SeekFrom, Write};
+
 pub(crate) const PAK_MAGIC: u32 = 0xBAC0_4AC0;
 pub(crate) const PAK_VERSION: u32 = 0;
 pub(crate) const PC_XOR_KEY: u8 = 0xF7;
 pub(crate) const PC_MAGIC: u32 = PAK_MAGIC ^ u32::from_le_bytes([PC_XOR_KEY; 4]);
+
+pub(crate) struct WireCursor<'a, R> {
+    reader: &'a mut R,
+    archive_len: u64,
+    xor_key: Option<u8>,
+}
+
+impl<'a, R: Read + Seek> WireCursor<'a, R> {
+    pub(crate) const fn new(reader: &'a mut R, archive_len: u64, xor_key: Option<u8>) -> Self {
+        Self {
+            reader,
+            archive_len,
+            xor_key,
+        }
+    }
+
+    pub(crate) fn position(&mut self) -> Result<u64> {
+        Ok(self.reader.stream_position()?)
+    }
+
+    pub(crate) fn check_end(&mut self) -> Result<()> {
+        let end = self.position()?;
+        if end != self.archive_len {
+            return Err(PakError::invalid(
+                "PAK payload",
+                end,
+                format!("{} trailing bytes remain", self.archive_len - end),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn seek(&mut self, position: u64, context: &'static str) -> Result<()> {
+        if position > self.archive_len {
+            return Err(PakError::invalid(
+                context,
+                self.archive_len,
+                format!("offset {position} exceeds archive length"),
+            ));
+        }
+        self.reader.seek(SeekFrom::Start(position))?;
+        Ok(())
+    }
+
+    pub(crate) fn array<const N: usize>(&mut self, context: &'static str) -> Result<[u8; N]> {
+        let mut output = [0_u8; N];
+        self.read_exact(&mut output, context)?;
+        Ok(output)
+    }
+
+    pub(crate) fn read_exact(&mut self, output: &mut [u8], context: &'static str) -> Result<()> {
+        let position = self.position()?;
+        let end = position
+            .checked_add(output.len() as u64)
+            .ok_or(PakError::IntegerOverflow { context })?;
+        if end > self.archive_len {
+            return Err(PakError::invalid(
+                context,
+                position,
+                format!(
+                    "need {} bytes but only {} remain",
+                    output.len(),
+                    self.archive_len - position
+                ),
+            ));
+        }
+        self.reader.read_exact(output)?;
+        if let Some(key) = self.xor_key {
+            for byte in output {
+                *byte ^= key;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn consume_and_check_zero(
+        &mut self,
+        mut length: usize,
+        context: &'static str,
+    ) -> Result<bool> {
+        let mut all_zero = true;
+        let mut buffer = [0_u8; 4096];
+        while length != 0 {
+            let chunk = length.min(buffer.len());
+            self.read_exact(&mut buffer[..chunk], context)?;
+            all_zero &= buffer[..chunk].iter().all(|byte| *byte == 0);
+            length -= chunk;
+        }
+        Ok(all_zero)
+    }
+
+    pub(crate) fn u8(&mut self, context: &'static str) -> Result<u8> {
+        Ok(self.array::<1>(context)?[0])
+    }
+
+    pub(crate) fn u16(&mut self, context: &'static str) -> Result<u16> {
+        Ok(u16::from_le_bytes(self.array(context)?))
+    }
+
+    pub(crate) fn u32(&mut self, context: &'static str) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.array(context)?))
+    }
+
+    pub(crate) fn u64(&mut self, context: &'static str) -> Result<u64> {
+        Ok(u64::from_le_bytes(self.array(context)?))
+    }
+}
+
+/// Count logical bytes without requiring the inner stream to support seeking.
+pub(crate) struct WireWriter<'a, W> {
+    writer: &'a mut W,
+    position: u64,
+    xor_key: Option<u8>,
+}
+
+impl<'a, W: Write> WireWriter<'a, W> {
+    pub(crate) fn new(writer: &'a mut W, xor_key: Option<u8>) -> Self {
+        Self {
+            writer,
+            position: 0,
+            xor_key,
+        }
+    }
+
+    pub(crate) const fn position(&self) -> u64 {
+        self.position
+    }
+
+    pub(crate) fn write_u16(&mut self, value: u16) -> Result<()> {
+        self.write_all(&value.to_le_bytes())?;
+        Ok(())
+    }
+
+    pub(crate) fn write_u32(&mut self, value: u32) -> Result<()> {
+        self.write_all(&value.to_le_bytes())?;
+        Ok(())
+    }
+
+    pub(crate) fn write_u64(&mut self, value: u64) -> Result<()> {
+        self.write_all(&value.to_le_bytes())?;
+        Ok(())
+    }
+}
+
+impl<W: Write> Write for WireWriter<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let written = if let Some(key) = self.xor_key {
+            let mut transformed = [0u8; 8192];
+            let len = bytes.len().min(transformed.len());
+            for (out, byte) in transformed[..len].iter_mut().zip(bytes) {
+                *out = byte ^ key;
+            }
+            self.writer.write(&transformed[..len])?
+        } else {
+            self.writer.write(bytes)?
+        };
+        self.position = self
+            .position
+            .checked_add(written as u64)
+            .ok_or(std::io::ErrorKind::InvalidInput)?;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.writer.flush()
+    }
+}

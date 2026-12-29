@@ -1,5 +1,7 @@
 //! Allocation and decompression limits for untrusted archives.
 
+use crate::error::{PakError, Result};
+
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
@@ -45,5 +47,46 @@ impl Default for DecodeLimits {
             max_entry_uncompressed_bytes: 1024 * 1024 * 1024,
             max_total_uncompressed_bytes: 4 * 1024 * 1024 * 1024,
         }
+    }
+}
+
+pub(crate) fn enforce_entry_limits(
+    stored_size: u64,
+    original_size: u64,
+    total_uncompressed: &mut u64,
+    limits: DecodeLimits,
+) -> Result<()> {
+    enforce_limit(
+        "stored entry bytes",
+        stored_size,
+        limits.max_entry_stored_bytes,
+    )?;
+    enforce_limit(
+        "uncompressed entry bytes",
+        original_size,
+        limits.max_entry_uncompressed_bytes,
+    )?;
+    *total_uncompressed =
+        total_uncompressed
+            .checked_add(original_size)
+            .ok_or(PakError::IntegerOverflow {
+                context: "total uncompressed bytes",
+            })?;
+    enforce_limit(
+        "total uncompressed bytes",
+        *total_uncompressed,
+        limits.max_total_uncompressed_bytes,
+    )
+}
+
+pub(crate) fn enforce_limit(resource: &'static str, requested: u64, limit: u64) -> Result<()> {
+    if requested > limit {
+        Err(PakError::LimitExceeded {
+            resource,
+            requested,
+            limit,
+        })
+    } else {
+        Ok(())
     }
 }

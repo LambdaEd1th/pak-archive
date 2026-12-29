@@ -13,6 +13,8 @@
 mod archive;
 pub mod error;
 mod flat;
+mod format;
+mod index;
 pub mod limits;
 mod options;
 mod path;
@@ -23,12 +25,19 @@ mod xctd;
 
 use std::io::{Cursor, Read, Seek};
 
-pub use archive::*;
+pub use archive::{PakArchive, PakEntry, PakEntryInfo, PakTimestamp};
 pub use error::{FormatAttempt, PakError, Result};
+pub use format::{
+    FlatProfile, PakCompression, PakDirectoryLayout, PakFormat, PakSourceInfo, XctdMetadata,
+};
+pub use index::PakIndex;
 pub use limits::DecodeLimits;
-pub use options::*;
-pub use path::{PakPath, PakPathError};
-pub use reader::{PakEntryReader, PakIndex, PakRange, PakReader};
+pub use options::{
+    CompatibilityMode, CompressionLevel, DecodeOptions, EncodeOptions, PakFormatHint,
+    ValidationMode,
+};
+pub use path::{PakPath, PakPathError, PathSeparator};
+pub use reader::{PakEntryReader, PakRange, PakReader};
 pub use writer::{
     PakWriteEntry, PakWriter, WritePhase, WriteProgress, WriteReport, WriteWarning, to_bytes,
     to_bytes_with_report, to_path_atomic, to_path_atomic_with_progress, to_seekable_writer,

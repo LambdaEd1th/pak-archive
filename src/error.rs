@@ -3,7 +3,7 @@
 use std::io;
 use thiserror::Error;
 
-use crate::options::PakSourceInfo;
+use crate::PakSourceInfo;
 
 pub type Result<T> = std::result::Result<T, PakError>;
 
@@ -84,6 +84,13 @@ pub struct FormatAttempt {
 }
 
 impl PakError {
+    pub(crate) fn allocation<T>(context: &'static str, count: usize) -> Self {
+        Self::AllocationFailed {
+            context,
+            requested: (count as u64).saturating_mul(size_of::<T>() as u64),
+        }
+    }
+
     pub(crate) fn invalid(context: &'static str, offset: u64, message: impl Into<String>) -> Self {
         Self::InvalidData {
             context,

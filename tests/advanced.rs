@@ -189,3 +189,85 @@ fn serde_rebuilds_the_archive_index_lazily_and_writer_revalidates_state() {
     assert_eq!(decoded.find_entry("nested/b.bin"), Some(1));
     decoded.validate().unwrap();
 }
+
+#[test]
+fn preflight_matches_the_writer_without_rejecting_intermediate_edits() {
+    let mut archive = flat_archive();
+    archive.rename_entry(0, "箱".repeat(85)).unwrap();
+    archive.validate_for_write().unwrap();
+    PakWriter::from_archive(&archive).validate().unwrap();
+    archive.rename_entry(0, "箱".repeat(86)).unwrap();
+    archive.validate().unwrap();
+    let error = archive.validate_for_write().unwrap_err().to_string();
+    assert_eq!(
+        error,
+        PakWriter::from_archive(&archive)
+            .validate()
+            .unwrap_err()
+            .to_string()
+    );
+    let mut sink = Cursor::new(Vec::new());
+    let err = pak_archive::to_seekable_writer(&archive, &mut sink).unwrap_err();
+    assert_eq!(error, err.to_string());
+    assert!(sink.into_inner().is_empty());
+}
+
+#[test]
+fn duplicate_lookup_agrees_across_snapshots_readers_and_edited_archives() {
+    let mut archive = flat_archive();
+    let path = [0xfe, b'k'];
+    archive.rename_entry(0, path.to_vec()).unwrap();
+    archive
+        .push_entry(PakEntry::new(path.to_vec(), [42]))
+        .unwrap();
+    let data = to_bytes(&archive).unwrap();
+    let reader = PakReader::new(Cursor::new(&data)).unwrap();
+    let snapshot = reader.index_snapshot();
+    assert_eq!(
+        snapshot
+            .entries_by_path(&path)
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>(),
+        [0, 2]
+    );
+    assert_eq!(reader.find_entry(path), Some(0));
+    assert_eq!(archive.find_entry(path), Some(0));
+    archive.remove_entry(0).unwrap();
+    assert_eq!(archive.find_entry(path), Some(1));
+    assert_eq!(snapshot.find_entry(path), Some(0));
+    assert_eq!(
+        snapshot
+            .attach(Cursor::new(&data))
+            .unwrap()
+            .read_entry(2)
+            .unwrap(),
+        [42]
+    );
+}
+
+#[test]
+fn atomic_cancellation_after_writing_payload_does_not_replace_the_destination() {
+    let dir = std::env::temp_dir().join(format!(
+        "pak-cancel-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("original.pak");
+    std::fs::write(&path, b"old").unwrap();
+    let result = pak_archive::to_path_atomic_with_progress(&flat_archive(), &path, |p| {
+        if p.total_input_bytes > 0 {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    assert!(matches!(result, Err(pak_archive::PakError::Cancelled)));
+    assert_eq!(std::fs::read(&path).unwrap(), b"old");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}

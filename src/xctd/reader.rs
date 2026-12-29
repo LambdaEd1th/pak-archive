@@ -4,8 +4,8 @@ use lzxd::{Lzxd, WindowSize};
 
 use super::{CONFIG, COUNT_MASK, FRAME, GROUP, HEADER, MAGIC, VERSION};
 use crate::error::{PakError, Result};
-use crate::flat::enforce_limit;
-use crate::options::{DecodeOptions, ValidationMode, XctdMetadata};
+use crate::limits::enforce_limit;
+use crate::{DecodeOptions, ValidationMode, XctdMetadata};
 
 /// One physical group and one decoded frame suffice even for large PAKs.
 /// Seeking backwards restarts the LZX stream at the group's first frame.

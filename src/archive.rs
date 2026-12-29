@@ -1,12 +1,11 @@
 //! Owned archive, entry metadata, and validated editing operations.
 
-use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use crate::index::PathIndex;
 use std::sync::OnceLock;
 
 use crate::error::{PakError, Result};
-use crate::options::{EncodeOptions, FlatProfile, PakCompression, PakFormat, PakSourceInfo};
 use crate::path::PakPath;
+use crate::{EncodeOptions, PakCompression, PakFormat, PakSourceInfo};
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -118,18 +117,10 @@ impl PakEntry {
             path: info.path,
             timestamp: info.timestamp,
             data,
-            ps3_compression: match format {
-                PakFormat::Flat {
-                    profile: FlatProfile::Ps3,
-                    ..
-                } => Some(info.flat_compression),
-                _ => None,
-            },
+            ps3_compression: format.ps3_default().map(|_| info.flat_compression),
         }
     }
 }
-
-type PathIndex = HashMap<u64, Vec<usize>>;
 
 /// Complete, editable PAK archive.
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -140,7 +131,7 @@ pub struct PakArchive {
     source: Option<PakSourceInfo>,
     entries: Vec<PakEntry>,
     #[cfg_attr(feature = "serde", serde(skip, default))]
-    path_index: OnceLock<PathIndex>,
+    path_index: OnceLock<Option<PathIndex>>,
 }
 
 impl Clone for PakArchive {
@@ -244,13 +235,7 @@ impl PakArchive {
         index: usize,
         compression: Option<PakCompression>,
     ) -> Result<()> {
-        if !matches!(
-            self.options.format,
-            PakFormat::Flat {
-                profile: FlatProfile::Ps3,
-                ..
-            }
-        ) {
+        if self.options.format.ps3_default().is_none() {
             return Err(PakError::IncompatibleMetadata {
                 entry: Some(index),
                 message: "per-file flat compression requires PS3 output",
@@ -265,13 +250,7 @@ impl PakArchive {
     }
 
     pub fn find_entry(&self, path: impl AsRef<[u8]>) -> Option<usize> {
-        let path = path.as_ref();
-        self.path_index()
-            .get(&path_hash(path))
-            .into_iter()
-            .flatten()
-            .copied()
-            .find(|index| self.entries[*index].path.as_bytes() == path)
+        self.entries_by_path(path.as_ref()).next().map(|(i, _)| i)
     }
 
     pub fn entry(&self, path: impl AsRef<[u8]>) -> Option<&PakEntry> {
@@ -283,11 +262,19 @@ impl PakArchive {
         &'a self,
         path: &'a [u8],
     ) -> impl Iterator<Item = (usize, &'a PakEntry)> + 'a {
-        self.path_index()
-            .get(&path_hash(path))
-            .into_iter()
-            .flatten()
-            .copied()
+        // Lookup remains available without an auxiliary index under memory pressure.
+        let index = self
+            .path_index
+            .get_or_init(|| PathIndex::build(self.entries.iter().map(PakEntry::path)).ok());
+        let fallback = if index.is_none() {
+            self.entries.len()
+        } else {
+            0
+        };
+        index
+            .iter()
+            .flat_map(move |idx| idx.candidates(path))
+            .chain(0..fallback)
             .filter(move |index| self.entries[*index].path.as_bytes() == path)
             .map(|index| (index, &self.entries[index]))
     }
@@ -371,16 +358,12 @@ impl PakArchive {
         self.options.format = format;
     }
 
+    /// Check the editable document. Use [`Self::validate_for_write`] for wire limits.
     pub fn validate(&self) -> Result<()> {
         for (index, entry) in self.entries.iter().enumerate() {
             validate_entry_path(index, &entry.path)?;
         }
         Ok(())
-    }
-
-    fn path_index(&self) -> &PathIndex {
-        self.path_index
-            .get_or_init(|| build_path_index(&self.entries))
     }
 
     fn invalidate_index(&mut self) {
@@ -396,21 +379,4 @@ pub(crate) fn validate_entry_path(index: usize, path: &PakPath) -> Result<()> {
         });
     }
     Ok(())
-}
-
-fn build_path_index(entries: &[PakEntry]) -> PathIndex {
-    let mut index = HashMap::with_capacity(entries.len());
-    for (entry_index, entry) in entries.iter().enumerate() {
-        index
-            .entry(path_hash(entry.path.as_bytes()))
-            .or_insert_with(Vec::new)
-            .push(entry_index);
-    }
-    index
-}
-
-pub(crate) fn path_hash(path: &[u8]) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    path.hash(&mut hasher);
-    hasher.finish()
 }

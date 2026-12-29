@@ -3,7 +3,7 @@ use std::io::{self, Seek, SeekFrom, Write};
 use lzxc::{Encoder, Strategy, WindowSize};
 
 use super::{CONFIG, FRAME, GROUP, HEADER, MAGIC, VERSION};
-use crate::options::{CompressionLevel, XctdMetadata};
+use crate::{CompressionLevel, XctdMetadata};
 
 // Leave two bytes for a raw marker and at least one byte of data in group 0.
 const MAX_GROUPS: usize = (GROUP - HEADER - 3) / 4;
@@ -13,7 +13,6 @@ const MAX_GROUPS: usize = (GROUP - HEADER - 3) / 4;
 pub(crate) struct XctdWriter<'a, W> {
     output: &'a mut W,
     base: u64,
-    position: u64,
     lengths: Vec<u32>,
     first: Vec<u8>,
     capacity: usize,
@@ -37,7 +36,6 @@ impl<'a, W: Write + Seek> XctdWriter<'a, W> {
         Ok(Self {
             base: output.stream_position()?,
             output,
-            position: 0,
             lengths: Vec::new(),
             first: Vec::new(),
             capacity: GROUP - HEADER - 4 * count_bound as usize,
@@ -168,22 +166,10 @@ impl<W: Write + Seek> Write for XctdWriter<'_, W> {
         }
         let take = (FRAME - self.frame.len()).min(buf.len());
         self.frame.extend_from_slice(&buf[..take]);
-        self.position += take as u64;
         Ok(take)
     }
 
     fn flush(&mut self) -> io::Result<()> {
         self.output.flush()
-    }
-}
-
-// Raw directory sizes are known up front. The flat writer only needs the
-// current *logical* position for alignment, never a backwards seek.
-impl<W> Seek for XctdWriter<'_, W> {
-    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
-        match from {
-            SeekFrom::Current(0) => Ok(self.position),
-            _ => Err(io::ErrorKind::Unsupported.into()),
-        }
     }
 }

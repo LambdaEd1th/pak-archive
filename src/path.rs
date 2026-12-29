@@ -7,13 +7,22 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
-use crate::options::PathSeparator;
-
 #[cfg(feature = "serde")]
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
     de::{SeqAccess, Visitor},
 };
+
+/// Path separator policy applied while encoding.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum PathSeparator {
+    #[default]
+    Preserve,
+    ForwardSlash,
+    Backslash,
+}
 
 /// A PAK path stored exactly as it appears on the wire.
 #[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
