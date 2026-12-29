@@ -1,7 +1,7 @@
 use std::io::{Cursor, Read, Seek, SeekFrom};
 
 use pak_archive::{
-    CompressionLevel, DecodeLimits, DecodeOptions, EncodeOptions, MetadataConversion, PakArchive,
+    CompressionLevel, DecodeLimits, DecodeOptions, EncodeOptions, PakArchive,
     PakCompression::{None as Raw, Zlib},
     PakDirectoryLayout, PakEntry, PakFormat, PakFormatHint, PakRange, PakReader, PakWriteEntry,
     PakWriter, ValidationMode, from_bytes, from_bytes_with_options, to_bytes, to_seekable_writer,
@@ -109,18 +109,14 @@ fn raw_xctd_groups_keep_inner_metadata_and_support_format_conversion() {
     let mut pak = from_bytes_with_options(&bytes, exact(XCTD)).unwrap();
     let info = pak.source_info().unwrap();
     assert_eq!(info.format, XCTD);
-    assert_eq!(
-        info.directory_layout,
-        Some(PakDirectoryLayout::Uncompressed)
-    );
+    assert_eq!(info.directory_layout, PakDirectoryLayout::Uncompressed);
     assert_eq!(pak.entry_flat_compression(0), Some(Raw));
     pak.replace_entry_data(0, b"edited".to_vec()).unwrap();
     pak.rename_entry(0, "a.ptx").unwrap();
     let output = to_bytes(&pak).unwrap();
     assert_eq!(&output[..13], &bytes[..13]);
     assert_eq!(from_bytes(&output).unwrap(), pak);
-    pak.set_format(XBOX, MetadataConversion::RejectLossy)
-        .unwrap();
+    pak.set_format(XBOX);
     assert_eq!(&to_bytes(&pak).unwrap()[4096..], b"edited");
     assert!(from_bytes_with_options(&bytes, exact(XBOX)).is_err());
     assert!(from_bytes_with_options(&flat, exact(XCTD)).is_err());
@@ -203,9 +199,7 @@ fn compressed_and_raw_groups_cross_entries_and_survive_random_access() {
     entry.read_exact(&mut [0; 13]).unwrap();
     entry.finish().unwrap();
     assert_eq!(reader.into_archive().unwrap().entries(), archive.entries());
-    archive
-        .set_format(XBOX, MetadataConversion::RejectLossy)
-        .unwrap();
+    archive.set_format(XBOX);
     assert_eq!(
         from_bytes(&to_bytes(&archive).unwrap()).unwrap().entries(),
         archive.entries()

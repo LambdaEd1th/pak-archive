@@ -17,7 +17,6 @@ pak-archive = { git = "https://github.com/LambdaEd1th/pak-archive" }
 - canonical unobfuscated PopCap/Twinning flat archives;
 - Xbox 360 flat archives and standalone PvZ PAKs with an XCTD/LZX wrapper;
 - PS3 Plants vs. Zombies archives with raw and zlib files in the same PAK;
-- TV ZIP containers through the default `tv` feature;
 - uncompressed and zlib-compressed flat payloads;
 - Twinning's canonical `stored_size`, `original_size`, `time` directory order;
 - read compatibility with the former Toolkit writer's reversed zlib sizes.
@@ -165,12 +164,12 @@ the source's opaque header fields. Recompression can change the file size.
 optimal parser. Both modes can store incompressible groups raw.
 
 ```rust
-use pak_archive::{MetadataConversion, PakCompression, PakFormat, from_bytes, to_bytes};
+use pak_archive::{PakCompression, PakFormat, from_bytes, to_bytes};
 
 let mut pak = from_bytes(&std::fs::read("main.pak")?)?;
-pak.set_format(PakFormat::xbox360(PakCompression::None), MetadataConversion::RejectLossy)?;
+pak.set_format(PakFormat::xbox360(PakCompression::None));
 let unpacked = to_bytes(&pak)?;
-pak.set_format(PakFormat::xbox360_xctd(), MetadataConversion::RejectLossy)?;
+pak.set_format(PakFormat::xbox360_xctd());
 let wrapped = to_bytes(&pak)?;
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
@@ -182,8 +181,9 @@ Each directory entry contains the stored size followed by the decoded size
 or zero for a raw file. The reader counts raw files at their full length
 when applying limits. Only the high bit ends the PS3 directory. The writer
 normalizes the flags to `00` and the terminator to `80`.
-Inspect `PakEntryInfo::flat_compression()` on an index
-or `PakArchive::entry_flat_compression(index)` before saving.
+Every indexed entry exposes its storage method through
+`PakEntryInfo::flat_compression()`. For an edited archive, use
+`PakArchive::entry_flat_compression(index)` to check the output method.
 
 ```rust
 use pak_archive::{EncodeOptions, PakArchive, PakCompression, PakEntry, PakFormat, to_bytes};
@@ -217,21 +217,18 @@ For known PS3 input, use
 semantics even in these cases. The hint sets the default for new files
 without changing the storage method of any existing file.
 
-## Editing, ranges, and TV metadata
+## Editing and ranges
 
-`PakArchive` keeps its encoding invariants behind validated insert, remove,
-rename, payload replacement, timestamp, and ZIP metadata methods. Changing
-between flat and TV containers requires an explicit `MetadataConversion`
-policy, so timestamps or directory entries are never discarded silently.
+`PakArchive` supports insertion, removal, renaming, payload replacement and
+timestamp edits. Every entry represents a file. Directory names are part of
+the file path. Use `set_format(format)` or `set_options(options)` to change
+the output settings while keeping existing paths, timestamps and PS3 overrides.
 
 `PakReader::from_range` reads a PAK embedded inside a larger seekable source.
 `PakReader::index_snapshot` produces a detached index that can be attached to
 independent handles for parallel extraction without reparsing the directory.
 `PakEntryReader::finish` drains and validates a partially consumed payload.
 
-TV ZIP writing preserves raw non-UTF-8 names, explicit directory entries,
-archive comments, supported per-entry metadata, and extra fields. ZIP64 records
-are emitted automatically when sizes, offsets, or entry counts require them.
 `to_path_atomic` writes through a sibling temporary file so failure or
 cancellation does not replace the destination.
 
@@ -241,7 +238,7 @@ All decoders enforce archive, directory, aggregate path, entry, and total
 decompression limits.
 `DecodeLimits::web()` provides a conservative browser profile.
 
-Disable optional Serde and TV/ZIP support when only flat PAK I/O is needed:
+Disable the default `serde` feature if you only need binary PAK I/O.
 
 ```toml
 [dependencies]
@@ -253,7 +250,7 @@ pak-archive = {
 
 The `fuzz/` package contains a `cargo-fuzz` decode/round-trip target. The test
 suite also covers fixed canonical bytes, legacy fields, malformed bounds,
-non-UTF-8 paths, TV metadata, strict alignment, lazy reads, and a byte-exact
+non-UTF-8 paths, strict alignment, lazy reads, and a byte-exact
 real PvZ `main.pak` when the local corpus is available.
 
 ## License

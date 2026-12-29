@@ -17,6 +17,21 @@ fn malformed_and_truncated_inputs_are_rejected() {
 }
 
 #[test]
+fn zip_signatures_are_rejected_as_invalid_pak_magic() {
+    use pak_archive::PakError;
+
+    // Include a complete empty ZIP so a ZIP reader could not reject it as truncated.
+    let mut empty = [0; 22];
+    empty[..4].copy_from_slice(b"PK\x05\x06");
+    for bytes in [&empty[..], b"PK\x03\x04", b"PK\x07\x08"] {
+        assert!(matches!(
+            from_bytes(bytes),
+            Err(PakError::InvalidMagic { found }) if found == bytes[..4]
+        ));
+    }
+}
+
+#[test]
 fn archive_and_entry_count_limits_are_enforced() {
     let archive = PakArchive::new(
         EncodeOptions::default(),

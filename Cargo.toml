@@ -11,19 +11,16 @@ repository = "https://github.com/LambdaEd1th/pak-archive"
 description = "Pure Rust reader and writer for PopCap PAK resource archives"
 
 [features]
-default = ["serde", "tv"]
+default = ["serde"]
 serde = ["dep:serde", "dep:serde_bytes"]
-tv = ["dep:crc32fast", "dep:zip"]
 
 [dependencies]
 flate2 = { version = "1.2.0", default-features = false, features = ["rust_backend"] }
-crc32fast = { version = "1.5.6", optional = true }
 lzxc = "0.2.1"
 lzxd = "0.2.7"
 serde = { version = "1.0.230", features = ["derive"], optional = true }
 serde_bytes = { version = "0.11.19", optional = true }
 thiserror = "2.0.27"
-zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2-zlib-rs", "unreserved"], optional = true }
 
 [dev-dependencies]
 serde_json = { version = "1.0.157", features = ["float_roundtrip"] }

@@ -1,12 +1,12 @@
 //! Pure Rust indexed reader and canonical writer for PopCap PAK archives.
 //!
 //! The crate supports XOR-obfuscated PC archives, canonical plain archives,
-//! aligned Xbox 360 (including XCTD/LZX) and PS3 PvZ archives, and ZIP-backed
-//! TV archives (default feature). [`PakReader`] indexes seekable inputs and
-//! decodes XCTD groups on demand. [`PakWriter`] accepts independent `Read` sources so large
-//! archives can also be created without owning every payload. Flat writers emit Twinning's canonical
-//! `stored_size`, `original_size`, `time` directory order while the compatible
-//! decoder can also read the historical Toolkit order.
+//! aligned Xbox 360 archives (including XCTD/LZX), and PS3 PvZ archives.
+//! [`PakReader`] indexes seekable inputs and decodes XCTD groups on demand.
+//! [`PakWriter`] accepts independent `Read` sources so large archives can be
+//! created without owning every payload. Flat writers emit Twinning's canonical
+//! `stored_size`, `original_size`, `time` directory order. The decoder also
+//! accepts the historical Toolkit order in compatibility mode.
 
 #![forbid(unsafe_code)]
 

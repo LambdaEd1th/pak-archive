@@ -2,7 +2,7 @@
 
 use std::io::{self, Read, Seek, SeekFrom};
 
-use crate::archive::{PakEntryInfo, PakEntryKind, PakTimestamp};
+use crate::archive::{PakEntryInfo, PakTimestamp};
 use crate::error::{FormatAttempt, PakError, Result};
 use crate::limits::DecodeLimits;
 use crate::options::{
@@ -52,7 +52,7 @@ impl Candidate {
         PakSourceInfo {
             format: self.format(),
             path_separator: PathSeparator::Preserve,
-            directory_layout: Some(self.layout),
+            directory_layout: self.layout,
             xctd: None,
         }
     }
@@ -266,7 +266,7 @@ fn probe_candidate<R: Read + Seek>(
 fn candidates(raw_magic: u32, options: DecodeOptions) -> Result<Vec<Candidate>> {
     let mut output = Vec::new();
     match options.format_hint {
-        PakFormatHint::Exact(PakFormat::TvZip { .. } | PakFormat::Xbox360Xctd) => {
+        PakFormatHint::Exact(PakFormat::Xbox360Xctd) => {
             return Err(PakError::InvalidMagic {
                 found: raw_magic.to_le_bytes(),
             });
@@ -422,12 +422,10 @@ fn parse_candidate<R: Read + Seek>(
         entries.push(FlatEntry {
             info: PakEntryInfo {
                 path,
-                kind: PakEntryKind::File,
                 timestamp: PakTimestamp::PopCap(time),
                 stored_size: size.stored as u64,
                 original_size: size.logical as u64,
-                flat_compression: Some(size.compression),
-                zip: None,
+                flat_compression: size.compression,
             },
             payload_offset: 0,
         });
@@ -439,7 +437,7 @@ fn parse_candidate<R: Read + Seek>(
     )?;
 
     for entry in &mut entries {
-        let method = entry.info.flat_compression.expect("flat entry");
+        let method = entry.info.flat_compression;
         entry.payload_offset = cursor.skip_payload(
             candidate
                 .profile
@@ -465,7 +463,7 @@ fn parse_candidate<R: Read + Seek>(
         && options.format_hint == PakFormatHint::Auto
         && entries
             .iter()
-            .all(|e| e.info.flat_compression == Some(PakCompression::None))
+            .all(|e| e.info.flat_compression == PakCompression::None)
     {
         source.format = PakFormat::ps3(PakCompression::None);
     }

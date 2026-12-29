@@ -5,15 +5,13 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::OnceLock;
 
 use crate::error::{PakError, Result};
-use crate::options::{
-    EncodeOptions, FlatProfile, PakCompression, PakFormat, PakSourceInfo, ZipCompression,
-};
+use crate::options::{EncodeOptions, FlatProfile, PakCompression, PakFormat, PakSourceInfo};
 use crate::path::PakPath;
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-/// Timestamp representation associated with an entry container.
+/// Optional 64-bit timestamp stored in the PAK directory.
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[cfg_attr(
@@ -24,118 +22,6 @@ pub enum PakTimestamp {
     #[default]
     None,
     PopCap(u64),
-    ZipMsDos {
-        date: u16,
-        time: u16,
-    },
-}
-
-/// Logical kind of an archive entry.
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
-pub enum PakEntryKind {
-    #[default]
-    File,
-    /// Explicit directory entry used by TV/ZIP containers.
-    Directory,
-    /// ZIP symbolic link whose payload stores the link target.
-    Symlink,
-}
-
-/// One preserved ZIP extra-data field.
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ZipExtraField {
-    header_id: u16,
-    #[cfg_attr(feature = "serde", serde(with = "serde_bytes"))]
-    data: Vec<u8>,
-    central_only: bool,
-}
-
-impl ZipExtraField {
-    pub fn new(header_id: u16, data: impl Into<Vec<u8>>, central_only: bool) -> Self {
-        Self {
-            header_id,
-            data: data.into(),
-            central_only,
-        }
-    }
-
-    pub const fn header_id(&self) -> u16 {
-        self.header_id
-    }
-
-    pub fn data(&self) -> &[u8] {
-        &self.data
-    }
-
-    pub const fn central_only(&self) -> bool {
-        self.central_only
-    }
-}
-
-/// ZIP-only metadata retained for editable TV archives.
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ZipEntryMetadata {
-    compression: ZipCompression,
-    unix_mode: Option<u32>,
-    comment: String,
-    extra_fields: Vec<ZipExtraField>,
-}
-
-impl Default for ZipEntryMetadata {
-    fn default() -> Self {
-        Self::new(ZipCompression::Deflated)
-    }
-}
-
-impl ZipEntryMetadata {
-    pub const fn new(compression: ZipCompression) -> Self {
-        Self {
-            compression,
-            unix_mode: None,
-            comment: String::new(),
-            extra_fields: Vec::new(),
-        }
-    }
-
-    pub const fn compression(&self) -> ZipCompression {
-        self.compression
-    }
-
-    pub fn set_compression(&mut self, compression: ZipCompression) {
-        self.compression = compression;
-    }
-
-    pub const fn unix_mode(&self) -> Option<u32> {
-        self.unix_mode
-    }
-
-    pub fn set_unix_mode(&mut self, unix_mode: Option<u32>) {
-        self.unix_mode = unix_mode;
-    }
-
-    pub fn comment(&self) -> &str {
-        &self.comment
-    }
-
-    pub fn set_comment(&mut self, comment: impl Into<String>) {
-        self.comment = comment.into();
-    }
-
-    pub fn extra_fields(&self) -> &[ZipExtraField] {
-        &self.extra_fields
-    }
-
-    pub fn add_extra_field(&mut self, field: ZipExtraField) {
-        self.extra_fields.push(field);
-    }
-
-    pub fn clear_extra_fields(&mut self) {
-        self.extra_fields.clear();
-    }
 }
 
 /// Metadata known without materializing an entry payload.
@@ -143,22 +29,15 @@ impl ZipEntryMetadata {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PakEntryInfo {
     pub(crate) path: PakPath,
-    pub(crate) kind: PakEntryKind,
     pub(crate) timestamp: PakTimestamp,
     pub(crate) stored_size: u64,
     pub(crate) original_size: u64,
-    pub(crate) zip: Option<ZipEntryMetadata>,
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub(crate) flat_compression: Option<PakCompression>,
+    pub(crate) flat_compression: PakCompression,
 }
 
 impl PakEntryInfo {
     pub fn path(&self) -> &PakPath {
         &self.path
-    }
-
-    pub const fn kind(&self) -> PakEntryKind {
-        self.kind
     }
 
     pub const fn timestamp(&self) -> PakTimestamp {
@@ -173,13 +52,9 @@ impl PakEntryInfo {
         self.original_size
     }
 
-    /// Storage method of this flat entry. ZIP entries have their own metadata.
-    pub const fn flat_compression(&self) -> Option<PakCompression> {
+    /// Storage method of the file inside the PAK.
+    pub const fn flat_compression(&self) -> PakCompression {
         self.flat_compression
-    }
-
-    pub fn zip_metadata(&self) -> Option<&ZipEntryMetadata> {
-        self.zip.as_ref()
     }
 }
 
@@ -188,9 +63,7 @@ impl PakEntryInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PakEntry {
     path: PakPath,
-    kind: PakEntryKind,
     timestamp: PakTimestamp,
-    zip: Option<ZipEntryMetadata>,
     #[cfg_attr(feature = "serde", serde(with = "serde_bytes"))]
     data: Vec<u8>,
     #[cfg_attr(feature = "serde", serde(default))]
@@ -201,40 +74,8 @@ impl PakEntry {
     pub fn new(path: impl Into<PakPath>, data: impl Into<Vec<u8>>) -> Self {
         Self {
             path: path.into(),
-            kind: PakEntryKind::File,
             timestamp: PakTimestamp::None,
-            zip: None,
             data: data.into(),
-            ps3_compression: None,
-        }
-    }
-
-    pub fn directory(path: impl Into<PakPath>) -> Self {
-        let mut path = path.into();
-        if !path.as_bytes().ends_with(b"/") {
-            let mut bytes = path.as_bytes().to_vec();
-            bytes.push(b'/');
-            path = PakPath::from(bytes);
-        }
-        Self {
-            path,
-            kind: PakEntryKind::Directory,
-            timestamp: PakTimestamp::None,
-            zip: Some(ZipEntryMetadata::new(ZipCompression::Stored)),
-            data: Vec::new(),
-            ps3_compression: None,
-        }
-    }
-
-    pub fn symlink(path: impl Into<PakPath>, target: impl Into<Vec<u8>>) -> Self {
-        let mut metadata = ZipEntryMetadata::new(ZipCompression::Stored);
-        metadata.set_unix_mode(Some(0o777));
-        Self {
-            path: path.into(),
-            kind: PakEntryKind::Symlink,
-            timestamp: PakTimestamp::None,
-            zip: Some(metadata),
-            data: target.into(),
             ps3_compression: None,
         }
     }
@@ -256,32 +97,12 @@ impl PakEntry {
         self.ps3_compression
     }
 
-    pub fn with_zip_metadata(
-        mut self,
-        timestamp: Option<(u16, u16)>,
-        metadata: ZipEntryMetadata,
-    ) -> Self {
-        self.timestamp = timestamp.map_or(PakTimestamp::None, |(date, time)| {
-            PakTimestamp::ZipMsDos { date, time }
-        });
-        self.zip = Some(metadata);
-        self
-    }
-
     pub fn path(&self) -> &PakPath {
         &self.path
     }
 
-    pub const fn kind(&self) -> PakEntryKind {
-        self.kind
-    }
-
     pub const fn timestamp(&self) -> PakTimestamp {
         self.timestamp
-    }
-
-    pub fn zip_metadata(&self) -> Option<&ZipEntryMetadata> {
-        self.zip.as_ref()
     }
 
     pub fn data(&self) -> &[u8] {
@@ -295,36 +116,17 @@ impl PakEntry {
     pub(crate) fn decoded(info: PakEntryInfo, format: PakFormat, data: Vec<u8>) -> Self {
         Self {
             path: info.path,
-            kind: info.kind,
             timestamp: info.timestamp,
-            zip: info.zip,
             data,
             ps3_compression: match format {
                 PakFormat::Flat {
                     profile: FlatProfile::Ps3,
                     ..
-                } => info.flat_compression,
+                } => Some(info.flat_compression),
                 _ => None,
             },
         }
     }
-}
-
-/// Policy used when changing an archive to a container with different metadata.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum MetadataConversion {
-    #[default]
-    RejectLossy,
-    Normalize,
-}
-
-/// Explicitly reported metadata changes made by [`PakArchive::set_format`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MetadataChange {
-    TimestampDropped { entry: usize },
-    ZipMetadataDropped { entry: usize },
-    EntryDropped { entry: usize, kind: PakEntryKind },
-    ArchiveCommentDropped,
 }
 
 type PathIndex = HashMap<u64, Vec<usize>>;
@@ -336,8 +138,6 @@ pub struct PakArchive {
     options: EncodeOptions,
     /// Original wire properties. This remains provenance after edits.
     source: Option<PakSourceInfo>,
-    #[cfg_attr(feature = "serde", serde(with = "serde_bytes"))]
-    zip_comment: Vec<u8>,
     entries: Vec<PakEntry>,
     #[cfg_attr(feature = "serde", serde(skip, default))]
     path_index: OnceLock<PathIndex>,
@@ -348,7 +148,6 @@ impl Clone for PakArchive {
         Self {
             options: self.options,
             source: self.source,
-            zip_comment: self.zip_comment.clone(),
             entries: self.entries.clone(),
             path_index: OnceLock::new(),
         }
@@ -359,7 +158,6 @@ impl PartialEq for PakArchive {
     fn eq(&self, other: &Self) -> bool {
         self.options == other.options
             && self.source == other.source
-            && self.zip_comment == other.zip_comment
             && self.entries == other.entries
     }
 }
@@ -377,7 +175,6 @@ impl PakArchive {
         Self {
             options,
             source: None,
-            zip_comment: Vec::new(),
             entries: Vec::new(),
             path_index: OnceLock::new(),
         }
@@ -387,7 +184,6 @@ impl PakArchive {
         let archive = Self {
             options,
             source: None,
-            zip_comment: Vec::new(),
             entries,
             path_index: OnceLock::new(),
         };
@@ -398,13 +194,11 @@ impl PakArchive {
     pub(crate) fn decoded(
         options: EncodeOptions,
         source: PakSourceInfo,
-        zip_comment: Vec<u8>,
         entries: Vec<PakEntry>,
     ) -> Result<Self> {
         let archive = Self {
             options,
             source: Some(source),
-            zip_comment,
             entries,
             path_index: OnceLock::new(),
         };
@@ -418,29 +212,6 @@ impl PakArchive {
 
     pub const fn source_info(&self) -> Option<PakSourceInfo> {
         self.source
-    }
-
-    pub fn zip_comment(&self) -> &[u8] {
-        &self.zip_comment
-    }
-
-    pub fn set_zip_comment(&mut self, comment: impl Into<Vec<u8>>) -> Result<()> {
-        if !matches!(self.options.format, PakFormat::TvZip { .. }) {
-            return Err(PakError::IncompatibleMetadata {
-                entry: None,
-                message: "flat PAK archives cannot store a ZIP archive comment",
-            });
-        }
-        let comment = comment.into();
-        if comment.len() > u16::MAX as usize {
-            return Err(PakError::LimitExceeded {
-                resource: "ZIP archive comment bytes",
-                requested: comment.len() as u64,
-                limit: u16::MAX as u64,
-            });
-        }
-        self.zip_comment = comment;
-        Ok(())
     }
 
     pub fn entries(&self) -> &[PakEntry] {
@@ -459,10 +230,10 @@ impl PakArchive {
         self.entries.get(index)
     }
 
-    /// The storage method the writer will use, or `None` for ZIP or a missing entry.
+    /// The storage method the writer will use, or `None` for a missing entry.
     pub fn entry_flat_compression(&self, index: usize) -> Option<PakCompression> {
         let entry = self.entry_at(index)?;
-        let (profile, compression) = self.options.format.flat_layout()?;
+        let (profile, compression) = self.options.format.flat_layout();
         Some(profile.entry_compression(compression, entry.ps3_compression, entry.data.len() as u64))
     }
 
@@ -522,7 +293,7 @@ impl PakArchive {
     }
 
     pub fn push_entry(&mut self, entry: PakEntry) -> Result<usize> {
-        validate_entry(self.options.format, self.entries.len(), &entry)?;
+        validate_entry_path(self.entries.len(), &entry.path)?;
         let index = self.entries.len();
         self.entries.push(entry);
         self.invalidate_index();
@@ -536,7 +307,7 @@ impl PakArchive {
                 entries: self.entries.len(),
             });
         }
-        validate_entry(self.options.format, index, &entry)?;
+        validate_entry_path(index, &entry.path)?;
         self.entries.insert(index, entry);
         self.invalidate_index();
         Ok(())
@@ -560,7 +331,9 @@ impl PakArchive {
             .entries
             .get_mut(index)
             .ok_or(PakError::InvalidEntryIndex { index, entries })?;
-        entry.path = path.into();
+        let path = path.into();
+        validate_entry_path(index, &path)?;
+        entry.path = path;
         self.invalidate_index();
         Ok(())
     }
@@ -575,12 +348,6 @@ impl PakArchive {
             .entries
             .get_mut(index)
             .ok_or(PakError::InvalidEntryIndex { index, entries })?;
-        if entry.kind == PakEntryKind::Directory {
-            return Err(PakError::IncompatibleMetadata {
-                entry: Some(index),
-                message: "directory entries cannot contain payload data",
-            });
-        }
         Ok(std::mem::replace(&mut entry.data, data.into()))
     }
 
@@ -590,116 +357,23 @@ impl PakArchive {
             .entries
             .get_mut(index)
             .ok_or(PakError::InvalidEntryIndex { index, entries })?;
-        let previous = entry.timestamp;
         entry.timestamp = timestamp;
-        if let Err(error) = validate_entry(self.options.format, index, entry) {
-            entry.timestamp = previous;
-            return Err(error);
-        }
         Ok(())
     }
 
-    pub fn set_entry_zip_metadata(
-        &mut self,
-        index: usize,
-        metadata: Option<ZipEntryMetadata>,
-    ) -> Result<()> {
-        let entries = self.entries.len();
-        let entry = self
-            .entries
-            .get_mut(index)
-            .ok_or(PakError::InvalidEntryIndex { index, entries })?;
-        let previous = std::mem::replace(&mut entry.zip, metadata);
-        if let Err(error) = validate_entry(self.options.format, index, entry) {
-            entry.zip = previous;
-            return Err(error);
-        }
-        Ok(())
-    }
-
-    pub fn set_options(
-        &mut self,
-        options: EncodeOptions,
-        conversion: MetadataConversion,
-    ) -> Result<Vec<MetadataChange>> {
-        let changes = self.set_format(options.format, conversion)?;
+    /// Change the output settings without modifying entries or their timestamps.
+    pub fn set_options(&mut self, options: EncodeOptions) {
         self.options = options;
-        Ok(changes)
     }
 
-    pub fn set_format(
-        &mut self,
-        format: PakFormat,
-        conversion: MetadataConversion,
-    ) -> Result<Vec<MetadataChange>> {
-        if format == self.options.format {
-            return Ok(Vec::new());
-        }
-        if conversion == MetadataConversion::RejectLossy {
-            for (index, entry) in self.entries.iter().enumerate() {
-                validate_entry(format, index, entry)?;
-            }
-            if !matches!(format, PakFormat::TvZip { .. }) && !self.zip_comment.is_empty() {
-                return Err(PakError::IncompatibleMetadata {
-                    entry: None,
-                    message: "changing to flat PAK would discard the ZIP archive comment",
-                });
-            }
-            self.options.format = format;
-            return Ok(Vec::new());
-        }
-
-        let mut changes = Vec::new();
-        match format {
-            PakFormat::Flat { .. } | PakFormat::Xbox360Xctd => {
-                let mut retained = Vec::with_capacity(self.entries.len());
-                for (index, mut entry) in self.entries.drain(..).enumerate() {
-                    if entry.kind != PakEntryKind::File {
-                        changes.push(MetadataChange::EntryDropped {
-                            entry: index,
-                            kind: entry.kind,
-                        });
-                        continue;
-                    }
-                    if matches!(entry.timestamp, PakTimestamp::ZipMsDos { .. }) {
-                        entry.timestamp = PakTimestamp::None;
-                        changes.push(MetadataChange::TimestampDropped { entry: index });
-                    }
-                    if entry.zip.take().is_some() {
-                        changes.push(MetadataChange::ZipMetadataDropped { entry: index });
-                    }
-                    retained.push(entry);
-                }
-                self.entries = retained;
-                if !self.zip_comment.is_empty() {
-                    self.zip_comment.clear();
-                    changes.push(MetadataChange::ArchiveCommentDropped);
-                }
-            }
-            PakFormat::TvZip { .. } => {
-                for (index, entry) in self.entries.iter_mut().enumerate() {
-                    if matches!(entry.timestamp, PakTimestamp::PopCap(_)) {
-                        entry.timestamp = PakTimestamp::None;
-                        changes.push(MetadataChange::TimestampDropped { entry: index });
-                    }
-                }
-            }
-        }
+    /// Switch the output format. Stored PS3 overrides survive a switch back.
+    pub fn set_format(&mut self, format: PakFormat) {
         self.options.format = format;
-        self.invalidate_index();
-        self.validate()?;
-        Ok(changes)
     }
 
     pub fn validate(&self) -> Result<()> {
-        if !matches!(self.options.format, PakFormat::TvZip { .. }) && !self.zip_comment.is_empty() {
-            return Err(PakError::IncompatibleMetadata {
-                entry: None,
-                message: "flat PAK archives cannot store a ZIP archive comment",
-            });
-        }
         for (index, entry) in self.entries.iter().enumerate() {
-            validate_entry(self.options.format, index, entry)?;
+            validate_entry_path(index, &entry.path)?;
         }
         Ok(())
     }
@@ -714,48 +388,12 @@ impl PakArchive {
     }
 }
 
-fn validate_entry(format: PakFormat, index: usize, entry: &PakEntry) -> Result<()> {
-    if entry.path.is_empty() {
+pub(crate) fn validate_entry_path(index: usize, path: &PakPath) -> Result<()> {
+    if path.is_empty() {
         return Err(PakError::IncompatibleMetadata {
             entry: Some(index),
             message: "entry path cannot be empty",
         });
-    }
-    if entry.kind == PakEntryKind::Directory && !entry.data.is_empty() {
-        return Err(PakError::IncompatibleMetadata {
-            entry: Some(index),
-            message: "directory entries cannot contain payload data",
-        });
-    }
-    match format {
-        PakFormat::Flat { .. } | PakFormat::Xbox360Xctd => {
-            if entry.kind != PakEntryKind::File {
-                return Err(PakError::IncompatibleMetadata {
-                    entry: Some(index),
-                    message: "flat PAK archives cannot store explicit directory entries",
-                });
-            }
-            if matches!(entry.timestamp, PakTimestamp::ZipMsDos { .. }) {
-                return Err(PakError::IncompatibleMetadata {
-                    entry: Some(index),
-                    message: "flat PAK archives cannot store ZIP timestamps",
-                });
-            }
-            if entry.zip.is_some() {
-                return Err(PakError::IncompatibleMetadata {
-                    entry: Some(index),
-                    message: "flat PAK archives cannot store ZIP metadata",
-                });
-            }
-        }
-        PakFormat::TvZip { .. } => {
-            if matches!(entry.timestamp, PakTimestamp::PopCap(_)) {
-                return Err(PakError::IncompatibleMetadata {
-                    entry: Some(index),
-                    message: "TV/ZIP archives cannot store PopCap timestamps",
-                });
-            }
-        }
     }
     Ok(())
 }

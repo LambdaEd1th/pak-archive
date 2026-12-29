@@ -2,8 +2,6 @@ use std::io::{Cursor, Read, Write};
 
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
-#[cfg(feature = "tv")]
-use pak_archive::ZipCompression;
 use pak_archive::{
     CompatibilityMode, DecodeOptions, EncodeOptions, PakArchive, PakCompression,
     PakDirectoryLayout, PakEntry, PakFormat, PakFormatHint, PakPath, PakReader, PakTimestamp,
@@ -18,14 +16,10 @@ fn archive(format: PakFormat) -> PakArchive {
         b"repeated data repeated data repeated data repeated data",
     );
     let second = PakEntry::new("images\\icon.ptx", vec![0, 1, 2, 3, 4, 5, 6, 7]);
-    let entries = if matches!(format, PakFormat::Flat { .. }) {
-        vec![
-            first.with_popcap_time(129_146_222_018_596_744),
-            second.with_popcap_time(42),
-        ]
-    } else {
-        vec![first, second]
-    };
+    let entries = vec![
+        first.with_popcap_time(129_146_222_018_596_744),
+        second.with_popcap_time(42),
+    ];
     PakArchive::new(
         EncodeOptions {
             format,
@@ -42,9 +36,7 @@ fn assert_entries_equal(expected: &PakArchive, actual: &PakArchive) {
     for (actual, expected) in actual.entries().iter().zip(expected.entries()) {
         assert_eq!(actual.path(), expected.path());
         assert_eq!(actual.data(), expected.data());
-        if !matches!(actual.timestamp(), PakTimestamp::ZipMsDos { .. }) {
-            assert_eq!(actual.timestamp(), expected.timestamp());
-        }
+        assert_eq!(actual.timestamp(), expected.timestamp());
     }
 }
 
@@ -72,7 +64,7 @@ fn plain_container_matches_the_twinning_layout() {
     assert_entries_equal(&archive, &decoded);
     assert_eq!(
         decoded.source_info().unwrap().directory_layout,
-        Some(PakDirectoryLayout::CanonicalZlib)
+        PakDirectoryLayout::CanonicalZlib
     );
 }
 
@@ -134,7 +126,7 @@ fn decoder_accepts_and_normalizes_legacy_toolkit_size_fields() {
     assert_eq!(decoded.entries()[0].data(), data);
     assert_eq!(
         decoded.source_info().unwrap().directory_layout,
-        Some(PakDirectoryLayout::LegacyToolkitZlib)
+        PakDirectoryLayout::LegacyToolkitZlib
     );
 
     let canonical = to_bytes(&decoded).unwrap();
@@ -145,7 +137,7 @@ fn decoder_accepts_and_normalizes_legacy_toolkit_size_fields() {
             .source_info()
             .unwrap()
             .directory_layout,
-        Some(PakDirectoryLayout::CanonicalZlib)
+        PakDirectoryLayout::CanonicalZlib
     );
 
     let strict = from_bytes_with_options(
@@ -200,40 +192,6 @@ fn seekable_writer_preserves_an_existing_prefix() {
     to_seekable_writer(&archive, &mut cursor).unwrap();
     assert_eq!(&cursor.get_ref()[..6], b"PREFIX");
     assert_eq!(&cursor.get_ref()[6..], expected);
-}
-
-#[cfg(feature = "tv")]
-#[test]
-fn tv_zip_round_trip_preserves_payloads_and_zip_metadata() {
-    let mut archive = archive(PakFormat::TvZip {
-        compression: ZipCompression::Deflated,
-    });
-    archive
-        .set_entry_timestamp(
-            0,
-            PakTimestamp::ZipMsDos {
-                date: 0x4D71,
-                time: 0x54CF,
-            },
-        )
-        .unwrap();
-    let mut metadata = pak_archive::ZipEntryMetadata::new(ZipCompression::Deflated);
-    metadata.set_unix_mode(Some(0o644));
-    metadata.set_comment("resource");
-    archive.set_entry_zip_metadata(0, Some(metadata)).unwrap();
-    let bytes = to_bytes(&archive).unwrap();
-    assert_eq!(&bytes[..4], b"PK\x03\x04");
-    let decoded = from_bytes(&bytes).unwrap();
-    assert_eq!(decoded.options().format, archive.options().format);
-    assert_entries_equal(&archive, &decoded);
-    assert_eq!(
-        decoded.entries()[0].zip_metadata().unwrap().comment(),
-        "resource"
-    );
-    assert_eq!(
-        decoded.entries()[0].zip_metadata().unwrap().compression(),
-        ZipCompression::Deflated
-    );
 }
 
 #[test]

@@ -3,12 +3,10 @@ use std::ops::ControlFlow;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pak_archive::{
-    DecodeLimits, DecodeOptions, EncodeOptions, MetadataConversion, PakArchive, PakCompression,
-    PakEntry, PakFormat, PakReader, PakTimestamp, PakWriteEntry, PakWriter, WritePhase,
-    ZipCompression, from_bytes, to_bytes, to_path_atomic,
+    DecodeLimits, DecodeOptions, EncodeOptions, PakArchive, PakCompression, PakEntry, PakFormat,
+    PakReader, PakTimestamp, PakWriteEntry, PakWriter, WritePhase, from_bytes, to_bytes,
+    to_path_atomic,
 };
-#[cfg(feature = "tv")]
-use pak_archive::{PakEntryKind, PathSeparator, ZipEntryMetadata, ZipExtraField};
 
 fn flat_archive() -> PakArchive {
     PakArchive::new(
@@ -113,108 +111,45 @@ fn archive_edits_keep_indexes_and_metadata_invariants_consistent() {
     archive.rename_entry(0, "renamed.bin").unwrap();
     assert_eq!(archive.find_entry("a.bin"), None);
     assert_eq!(archive.find_entry("renamed.bin"), Some(0));
-    assert!(
-        archive
-            .set_format(
-                PakFormat::TvZip {
-                    compression: ZipCompression::Deflated,
-                },
-                MetadataConversion::RejectLossy,
-            )
-            .is_err()
-    );
-    let changes = archive
-        .set_format(
-            PakFormat::TvZip {
-                compression: ZipCompression::Deflated,
-            },
-            MetadataConversion::Normalize,
-        )
+    assert!(archive.rename_entry(0, "").is_err());
+    assert_eq!(archive.find_entry("renamed.bin"), Some(0));
+    archive.set_format(PakFormat::plain(PakCompression::None));
+    assert_eq!(archive.entries()[0].timestamp(), PakTimestamp::PopCap(7));
+    archive
+        .set_entry_timestamp(0, PakTimestamp::PopCap(99))
         .unwrap();
-    assert!(!changes.is_empty());
-    assert_eq!(archive.entries()[0].timestamp(), PakTimestamp::None);
+    let reopened = from_bytes(&to_bytes(&archive).unwrap()).unwrap();
+    assert_eq!(
+        reopened.entry("renamed.bin").unwrap().timestamp(),
+        PakTimestamp::PopCap(99)
+    );
     archive.validate().unwrap();
 }
 
 #[test]
 fn directory_and_path_byte_limits_are_enforced_during_detection() {
     let bytes = to_bytes(&flat_archive()).unwrap();
-    let options = DecodeOptions {
-        limits: DecodeLimits {
-            max_total_path_bytes: 2,
-            ..DecodeLimits::default()
-        },
-        ..DecodeOptions::default()
-    };
-    assert!(PakReader::with_options(Cursor::new(bytes), options).is_err());
-}
-
-#[cfg(feature = "tv")]
-#[test]
-fn tv_zip_round_trips_raw_names_directories_comments_and_extra_fields() {
-    let raw_path = pak_archive::PakPath::from(vec![b'r', b'a', b'w', b'/', 0xFF, b'.', b'b']);
-    let mut metadata = ZipEntryMetadata::new(ZipCompression::Deflated);
-    metadata.set_unix_mode(Some(0o640));
-    metadata.set_comment("entry comment");
-    metadata.add_extra_field(ZipExtraField::new(0xCAFE, [1, 2, 3, 4], false));
-    let file = PakEntry::new(raw_path.clone(), b"payload")
-        .with_zip_metadata(Some((0x4D71, 0x54CF)), metadata);
-    let mut archive = PakArchive::new(
-        EncodeOptions {
-            format: PakFormat::TvZip {
-                compression: ZipCompression::Deflated,
-            },
-            path_separator: PathSeparator::Preserve,
-            ..EncodeOptions::default()
-        },
-        vec![
-            PakEntry::directory("raw"),
-            file,
-            PakEntry::symlink("raw/link", b"../target.bin"),
-        ],
-    )
-    .unwrap();
-    archive
-        .set_zip_comment(vec![0xFF, 0, b'P', b'A', b'K'])
-        .unwrap();
-
-    let decoded = from_bytes(&to_bytes(&archive).unwrap()).unwrap();
-    assert_eq!(decoded.zip_comment(), [0xFF, 0, b'P', b'A', b'K']);
-    assert_eq!(decoded.entries()[0].kind(), PakEntryKind::Directory);
-    assert_eq!(decoded.entries()[1].path(), &raw_path);
-    assert_eq!(decoded.entries()[2].kind(), PakEntryKind::Symlink);
-    assert_eq!(decoded.entries()[2].data(), b"../target.bin");
-    let decoded_metadata = decoded.entries()[1].zip_metadata().unwrap();
-    assert_eq!(decoded_metadata.comment(), "entry comment");
-    assert!(
-        decoded_metadata
-            .extra_fields()
-            .iter()
-            .any(|field| { field.header_id() == 0xCAFE && field.data() == [1, 2, 3, 4] })
-    );
-
-    let second = from_bytes(&to_bytes(&decoded).unwrap()).unwrap();
-    assert_eq!(second.entries()[1].path(), &raw_path);
-
-    let limited = DecodeOptions {
-        limits: DecodeLimits {
+    for limits in [
+        DecodeLimits {
             max_directory_bytes: 1,
             ..DecodeLimits::default()
         },
-        ..DecodeOptions::default()
-    };
-    assert!(PakReader::with_options(Cursor::new(to_bytes(&archive).unwrap()), limited).is_err());
+        DecodeLimits {
+            max_total_path_bytes: 2,
+            ..DecodeLimits::default()
+        },
+    ] {
+        let options = DecodeOptions {
+            limits,
+            ..DecodeOptions::default()
+        };
+        assert!(PakReader::with_options(Cursor::new(&bytes), options).is_err());
+    }
 }
 
-#[cfg(feature = "tv")]
 #[test]
-fn tv_zip_empty_and_zip64_entry_count_archives_reopen() {
-    let options = EncodeOptions {
-        format: PakFormat::TvZip {
-            compression: ZipCompression::Stored,
-        },
-        ..EncodeOptions::default()
-    };
+fn empty_and_large_pak_directories_reopen() {
+    let options = EncodeOptions::default();
     let empty = PakArchive::empty(options);
     assert!(from_bytes(&to_bytes(&empty).unwrap()).unwrap().is_empty());
 

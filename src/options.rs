@@ -62,16 +62,6 @@ pub enum PakCompression {
     Zlib,
 }
 
-/// Compression method used when creating a TV ZIP container.
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
-pub enum ZipCompression {
-    Stored,
-    #[default]
-    Deflated,
-}
-
 /// Complete, valid PAK wire format.
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -84,9 +74,6 @@ pub enum PakFormat {
     /// Xbox 360 PvZ PAK wrapped in independently seekable XCTD/LZX groups.
     /// Entries in the inner directory are always stored raw.
     Xbox360Xctd,
-    TvZip {
-        compression: ZipCompression,
-    },
 }
 
 impl PakFormat {
@@ -115,14 +102,13 @@ impl PakFormat {
         Self::Xbox360Xctd
     }
 
-    pub(crate) const fn flat_layout(self) -> Option<(FlatProfile, PakCompression)> {
+    pub(crate) const fn flat_layout(self) -> (FlatProfile, PakCompression) {
         match self {
             Self::Flat {
                 profile,
                 compression,
-            } => Some((profile, compression)),
-            Self::Xbox360Xctd => Some((FlatProfile::Xbox360, PakCompression::None)),
-            Self::TvZip { .. } => None,
+            } => (profile, compression),
+            Self::Xbox360Xctd => (FlatProfile::Xbox360, PakCompression::None),
         }
     }
 
@@ -153,7 +139,7 @@ pub enum PathSeparator {
     Backslash,
 }
 
-/// Compression effort for zlib, ZIP-deflate and Xbox 360 XCTD writers.
+/// Compression effort for zlib and Xbox 360 XCTD writers.
 /// XCTD uses literal-only LZX for Fast and optimal parsing otherwise.
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -177,24 +163,11 @@ impl CompressionLevel {
 
 /// Encoding policy for a newly written archive.
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EncodeOptions {
     pub format: PakFormat,
     pub path_separator: PathSeparator,
     pub compression_level: CompressionLevel,
-    /// Preserve per-entry ZIP compression and timestamps when available.
-    pub preserve_zip_metadata: bool,
-}
-
-impl Default for EncodeOptions {
-    fn default() -> Self {
-        Self {
-            format: PakFormat::default(),
-            path_separator: PathSeparator::Preserve,
-            compression_level: CompressionLevel::Default,
-            preserve_zip_metadata: true,
-        }
-    }
 }
 
 /// Directory-field layout observed in a flat archive.
@@ -223,7 +196,7 @@ pub struct XctdMetadata {
 pub struct PakSourceInfo {
     pub format: PakFormat,
     pub path_separator: PathSeparator,
-    pub directory_layout: Option<PakDirectoryLayout>,
+    pub directory_layout: PakDirectoryLayout,
     #[cfg_attr(feature = "serde", serde(default))]
     pub xctd: Option<XctdMetadata>,
 }

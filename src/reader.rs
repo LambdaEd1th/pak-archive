@@ -6,13 +6,8 @@ use std::io::{self, Read, Seek, SeekFrom};
 use flate2::read::ZlibDecoder;
 
 use crate::archive::{PakArchive, PakEntry, PakEntryInfo, path_hash};
-#[cfg(feature = "tv")]
-use crate::archive::{PakEntryKind, PakTimestamp, ZipEntryMetadata, ZipExtraField};
 use crate::error::{PakError, Result};
 use crate::flat::{self, FlatEntry, StoredReader};
-use crate::limits::DecodeLimits;
-#[cfg(feature = "tv")]
-use crate::options::ZipCompression;
 use crate::options::{
     CompressionLevel, DecodeOptions, EncodeOptions, FlatProfile, PakCompression, PakFormat,
     PakFormatHint, PakSourceInfo,
@@ -23,24 +18,6 @@ use crate::xctd::{self, XctdReader};
 enum ReaderBackend<R> {
     Flat(R),
     Xctd(Box<XctdReader<R>>),
-    #[cfg(feature = "tv")]
-    Tv(zip::ZipArchive<R>),
-}
-
-#[derive(Debug, Clone, Copy)]
-enum EntryLocation {
-    Flat {
-        payload_offset: u64,
-        profile: FlatProfile,
-    },
-    #[cfg(feature = "tv")]
-    Tv { zip_index: usize },
-}
-
-#[derive(Debug, Clone)]
-struct IndexedEntry {
-    info: PakEntryInfo,
-    location: EntryLocation,
 }
 
 /// Detached directory index that can be attached to independent handles of
@@ -49,8 +26,7 @@ struct IndexedEntry {
 pub struct PakIndex {
     archive_len: u64,
     source: PakSourceInfo,
-    zip_comment: Vec<u8>,
-    entries: Vec<IndexedEntry>,
+    entries: Vec<FlatEntry>,
     path_index: HashMap<u64, Vec<usize>>,
     options: DecodeOptions,
 }
@@ -60,8 +36,7 @@ pub struct PakReader<R> {
     backend: ReaderBackend<R>,
     archive_len: u64,
     source: PakSourceInfo,
-    zip_comment: Vec<u8>,
-    entries: Vec<IndexedEntry>,
+    entries: Vec<FlatEntry>,
     path_index: HashMap<u64, Vec<usize>>,
     options: DecodeOptions,
 }
@@ -84,12 +59,6 @@ impl<R: Read + Seek> PakReader<R> {
 
         let magic = raw_magic.to_le_bytes();
         let (backend, index) = match options.format_hint {
-            PakFormatHint::Auto | PakFormatHint::Exact(PakFormat::TvZip { .. })
-                if is_zip_magic(magic) =>
-            {
-                preflight_zip_directory(&mut reader, archive_len, options.limits)?;
-                return Self::from_tv(reader, archive_len, options);
-            }
             PakFormatHint::Auto | PakFormatHint::Exact(PakFormat::Xbox360Xctd)
                 if magic == xctd::MAGIC =>
             {
@@ -108,18 +77,12 @@ impl<R: Read + Seek> PakReader<R> {
             }
             _ => return Err(PakError::InvalidMagic { found: magic }),
         };
-        let (profile, _) = index.source.format.flat_layout().expect("flat index");
-        let entries: Vec<IndexedEntry> = index
-            .entries
-            .into_iter()
-            .map(|entry| flat_indexed_entry(entry, profile))
-            .collect();
+        let entries = index.entries;
         let path_index = build_path_index(&entries)?;
         Ok(Self {
             backend,
             archive_len,
             source: index.source,
-            zip_comment: Vec::new(),
             entries,
             path_index,
             options,
@@ -134,15 +97,10 @@ impl<R: Read + Seek> PakReader<R> {
         PakIndex {
             archive_len: self.archive_len,
             source: self.source,
-            zip_comment: self.zip_comment.clone(),
             entries: self.entries.clone(),
             path_index: self.path_index.clone(),
             options: self.options,
         }
-    }
-
-    pub fn zip_comment(&self) -> &[u8] {
-        &self.zip_comment
     }
 
     pub fn entries(&self) -> impl ExactSizeIterator<Item = &PakEntryInfo> {
@@ -188,37 +146,22 @@ impl<R: Read + Seek> PakReader<R> {
         })?;
         let expected_size = entry.info.original_size;
         let stored_size = entry.info.stored_size;
-        let backend = match (&mut self.backend, entry.location) {
-            (ReaderBackend::Xctd(reader), EntryLocation::Flat { payload_offset, .. }) => {
-                EntryReaderBackend::Xctd(StoredReader::new(
-                    reader.as_mut(),
-                    payload_offset,
-                    stored_size,
-                    None,
-                )?)
-            }
-            (
-                ReaderBackend::Flat(reader),
-                EntryLocation::Flat {
-                    payload_offset,
-                    profile,
-                },
-            ) => {
+        let payload_offset = entry.payload_offset;
+        let backend = match &mut self.backend {
+            ReaderBackend::Xctd(reader) => EntryReaderBackend::Xctd(StoredReader::new(
+                reader.as_mut(),
+                payload_offset,
+                stored_size,
+                None,
+            )?),
+            ReaderBackend::Flat(reader) => {
+                let (profile, _) = self.source.format.flat_layout();
                 let stored =
                     StoredReader::new(reader, payload_offset, stored_size, flat::xor_key(profile))?;
-                match entry.info.flat_compression.expect("flat entry") {
+                match entry.info.flat_compression {
                     PakCompression::None => EntryReaderBackend::Stored(stored),
                     PakCompression::Zlib => EntryReaderBackend::Zlib(ZlibDecoder::new(stored)),
                 }
-            }
-            #[cfg(feature = "tv")]
-            (ReaderBackend::Tv(archive), EntryLocation::Tv { zip_index }) => {
-                EntryReaderBackend::Zip(archive.by_index(zip_index)?)
-            }
-            #[cfg(feature = "tv")]
-            (ReaderBackend::Flat(_) | ReaderBackend::Xctd(_), EntryLocation::Tv { .. })
-            | (ReaderBackend::Tv(_), EntryLocation::Flat { .. }) => {
-                unreachable!("reader backend and entry location diverged")
             }
         };
         Ok(PakEntryReader {
@@ -283,10 +226,8 @@ impl<R: Read + Seek> PakReader<R> {
                 format: self.source.format,
                 path_separator: self.source.path_separator,
                 compression_level: CompressionLevel::Default,
-                preserve_zip_metadata: true,
             },
             self.source,
-            self.zip_comment.clone(),
             entries,
         )
     }
@@ -299,155 +240,17 @@ impl<R: Read + Seek> PakReader<R> {
         match self.backend {
             ReaderBackend::Flat(reader) => reader,
             ReaderBackend::Xctd(reader) => reader.into_inner(),
-            #[cfg(feature = "tv")]
-            ReaderBackend::Tv(archive) => archive.into_inner(),
         }
     }
 
     pub fn options(&self) -> DecodeOptions {
         self.options
     }
-
-    #[cfg(feature = "tv")]
-    fn from_tv(reader: R, archive_len: u64, options: DecodeOptions) -> Result<Self> {
-        use crate::path::PakPath;
-
-        let mut archive = zip::ZipArchive::new(reader)?;
-        let zip_comment = archive.comment().to_vec();
-        if archive.len() > options.limits.max_entries {
-            return Err(PakError::LimitExceeded {
-                resource: "ZIP entry count",
-                requested: archive.len() as u64,
-                limit: options.limits.max_entries as u64,
-            });
-        }
-        let mut entries = Vec::new();
-        let mut total_uncompressed = 0_u64;
-        let mut total_path_bytes = 0_u64;
-        let mut has_deflated = false;
-        for zip_index in 0..archive.len() {
-            let file = archive.by_index(zip_index)?;
-            if file.encrypted() {
-                return Err(PakError::EncryptedZipEntry { entry: zip_index });
-            }
-            flat::enforce_limit(
-                "ZIP stored entry bytes",
-                file.compressed_size(),
-                options.limits.max_entry_stored_bytes,
-            )?;
-            flat::enforce_limit(
-                "ZIP uncompressed entry bytes",
-                file.size(),
-                options.limits.max_entry_uncompressed_bytes,
-            )?;
-            total_uncompressed =
-                total_uncompressed
-                    .checked_add(file.size())
-                    .ok_or(PakError::IntegerOverflow {
-                        context: "ZIP total uncompressed bytes",
-                    })?;
-            flat::enforce_limit(
-                "ZIP total uncompressed bytes",
-                total_uncompressed,
-                options.limits.max_total_uncompressed_bytes,
-            )?;
-            total_path_bytes = total_path_bytes
-                .checked_add(file.name_raw().len() as u64)
-                .ok_or(PakError::IntegerOverflow {
-                    context: "ZIP total path bytes",
-                })?;
-            flat::enforce_limit(
-                "ZIP total path bytes",
-                total_path_bytes,
-                options.limits.max_total_path_bytes,
-            )?;
-            entries
-                .try_reserve(1)
-                .map_err(|_| PakError::AllocationFailed {
-                    context: "ZIP entry metadata",
-                    requested: (entries.len() + 1) as u64,
-                })?;
-            let timestamp =
-                file.last_modified()
-                    .map_or(PakTimestamp::None, |time| PakTimestamp::ZipMsDos {
-                        date: time.datepart(),
-                        time: time.timepart(),
-                    });
-            let compression = if file.compression() == zip::CompressionMethod::Stored {
-                ZipCompression::Stored
-            } else if file.compression() == zip::CompressionMethod::Deflated {
-                ZipCompression::Deflated
-            } else {
-                return Err(PakError::invalid(
-                    "ZIP compression method",
-                    zip_index as u64,
-                    format!("unsupported method {:?}", file.compression()),
-                ));
-            };
-            has_deflated |= compression == ZipCompression::Deflated;
-            let mut zip_metadata = ZipEntryMetadata::new(compression);
-            zip_metadata.set_unix_mode(file.unix_mode());
-            zip_metadata.set_comment(file.comment());
-            for field in parse_zip_extra_fields(file.extra_data().as_deref(), zip_index)? {
-                zip_metadata.add_extra_field(field);
-            }
-            entries.push(IndexedEntry {
-                info: PakEntryInfo {
-                    path: PakPath::from(file.name_raw().to_vec()),
-                    kind: if file.is_dir() {
-                        PakEntryKind::Directory
-                    } else if file.is_symlink() {
-                        PakEntryKind::Symlink
-                    } else {
-                        PakEntryKind::File
-                    },
-                    timestamp,
-                    stored_size: file.compressed_size(),
-                    original_size: file.size(),
-                    zip: Some(zip_metadata),
-                    flat_compression: None,
-                },
-                location: EntryLocation::Tv { zip_index },
-            });
-        }
-        let separator = flat::detect_path_separator(entries.iter().map(|entry| &entry.info.path));
-        let source = PakSourceInfo {
-            format: PakFormat::TvZip {
-                compression: if has_deflated {
-                    ZipCompression::Deflated
-                } else {
-                    ZipCompression::Stored
-                },
-            },
-            path_separator: separator,
-            directory_layout: None,
-            xctd: None,
-        };
-        let path_index = build_path_index(&entries)?;
-        Ok(Self {
-            backend: ReaderBackend::Tv(archive),
-            archive_len,
-            source,
-            zip_comment,
-            entries,
-            path_index,
-            options,
-        })
-    }
-
-    #[cfg(not(feature = "tv"))]
-    fn from_tv(_reader: R, _archive_len: u64, _options: DecodeOptions) -> Result<Self> {
-        Err(PakError::TvFeatureDisabled)
-    }
 }
 
 impl PakIndex {
     pub const fn source_info(&self) -> PakSourceInfo {
         self.source
-    }
-
-    pub fn zip_comment(&self) -> &[u8] {
-        &self.zip_comment
     }
 
     pub fn entries(&self) -> impl ExactSizeIterator<Item = &PakEntryInfo> {
@@ -499,23 +302,11 @@ impl PakIndex {
                 }
                 ReaderBackend::Flat(reader)
             }
-            #[cfg(feature = "tv")]
-            PakFormat::TvZip { .. } => {
-                if !is_zip_magic(raw_magic.to_le_bytes()) {
-                    return Err(PakError::InvalidMagic {
-                        found: raw_magic.to_le_bytes(),
-                    });
-                }
-                ReaderBackend::Tv(zip::ZipArchive::new(reader)?)
-            }
-            #[cfg(not(feature = "tv"))]
-            PakFormat::TvZip { .. } => return Err(PakError::TvFeatureDisabled),
         };
         Ok(PakReader {
             backend,
             archive_len: self.archive_len,
             source: self.source,
-            zip_comment: self.zip_comment.clone(),
             entries: self.entries.clone(),
             path_index: self.path_index.clone(),
             options: self.options,
@@ -620,7 +411,7 @@ impl<R: Read + Seek> PakReader<PakRange<R>> {
     }
 }
 
-fn build_path_index(entries: &[IndexedEntry]) -> Result<HashMap<u64, Vec<usize>>> {
+fn build_path_index(entries: &[FlatEntry]) -> Result<HashMap<u64, Vec<usize>>> {
     let mut index = HashMap::new();
     index
         .try_reserve(entries.len())
@@ -643,65 +434,10 @@ fn build_path_index(entries: &[IndexedEntry]) -> Result<HashMap<u64, Vec<usize>>
     Ok(index)
 }
 
-#[cfg(feature = "tv")]
-fn parse_zip_extra_fields(raw: Option<&[u8]>, entry: usize) -> Result<Vec<ZipExtraField>> {
-    let Some(raw) = raw else {
-        return Ok(Vec::new());
-    };
-    let mut fields = Vec::new();
-    let mut offset = 0_usize;
-    while offset < raw.len() {
-        if raw.len() - offset < 4 {
-            return Err(PakError::invalid(
-                "ZIP extra data",
-                entry as u64,
-                "field header is truncated",
-            ));
-        }
-        let header_id = u16::from_le_bytes([raw[offset], raw[offset + 1]]);
-        let length = u16::from_le_bytes([raw[offset + 2], raw[offset + 3]]) as usize;
-        offset += 4;
-        let end = offset
-            .checked_add(length)
-            .ok_or(PakError::IntegerOverflow {
-                context: "ZIP extra field end",
-            })?;
-        if end > raw.len() {
-            return Err(PakError::invalid(
-                "ZIP extra data",
-                entry as u64,
-                "field payload is truncated",
-            ));
-        }
-        // ZIP64 sizes and offsets are regenerated by the writer.
-        if header_id != 0x0001 {
-            fields.push(ZipExtraField::new(
-                header_id,
-                raw[offset..end].to_vec(),
-                false,
-            ));
-        }
-        offset = end;
-    }
-    Ok(fields)
-}
-
-fn flat_indexed_entry(entry: FlatEntry, profile: FlatProfile) -> IndexedEntry {
-    IndexedEntry {
-        info: entry.info,
-        location: EntryLocation::Flat {
-            payload_offset: entry.payload_offset,
-            profile,
-        },
-    }
-}
-
 enum EntryReaderBackend<'a, R: Read + Seek> {
     Stored(StoredReader<'a, R>),
     Xctd(StoredReader<'a, XctdReader<R>>),
     Zlib(ZlibDecoder<StoredReader<'a, R>>),
-    #[cfg(feature = "tv")]
-    Zip(zip::read::ZipFile<'a, R>),
 }
 
 /// Streaming reader returned by [`PakReader::open_entry`].
@@ -742,8 +478,6 @@ impl<R: Read + Seek> PakEntryReader<'_, R> {
             EntryReaderBackend::Stored(reader) => reader.read(buffer),
             EntryReaderBackend::Xctd(reader) => reader.read(buffer),
             EntryReaderBackend::Zlib(reader) => reader.read(buffer),
-            #[cfg(feature = "tv")]
-            EntryReaderBackend::Zip(reader) => reader.read(buffer),
         }
     }
 
@@ -825,128 +559,4 @@ fn read_magic(reader: &mut impl Read) -> Result<u32> {
         return Err(PakError::InvalidMagic { found: bytes });
     }
     Ok(u32::from_le_bytes(bytes))
-}
-
-fn is_zip_magic(bytes: [u8; 4]) -> bool {
-    matches!(
-        bytes,
-        [b'P', b'K', 3, 4] | [b'P', b'K', 5, 6] | [b'P', b'K', 7, 8]
-    )
-}
-
-fn preflight_zip_directory<R: Read + Seek>(
-    reader: &mut R,
-    archive_len: u64,
-    limits: DecodeLimits,
-) -> Result<()> {
-    const EOCD_MIN: u64 = 22;
-    const MAX_COMMENT: u64 = u16::MAX as u64;
-    if archive_len < EOCD_MIN {
-        return Err(PakError::invalid(
-            "ZIP end record",
-            archive_len,
-            "archive is shorter than the end-of-central-directory record",
-        ));
-    }
-    let tail_len = archive_len.min(EOCD_MIN + MAX_COMMENT) as usize;
-    let tail_start = archive_len - tail_len as u64;
-    reader.seek(SeekFrom::Start(tail_start))?;
-    let mut tail = vec![0_u8; tail_len];
-    reader.read_exact(&mut tail)?;
-    let eocd_index = (0..=tail.len() - EOCD_MIN as usize)
-        .rev()
-        .find(|index| {
-            tail[*index..].starts_with(b"PK\x05\x06")
-                && tail.len() - *index
-                    == EOCD_MIN as usize + read_u16_at(&tail, *index + 20) as usize
-        })
-        .ok_or_else(|| {
-            PakError::invalid(
-                "ZIP end record",
-                tail_start,
-                "end-of-central-directory signature was not found",
-            )
-        })?;
-    let eocd_offset = tail_start + eocd_index as u64;
-    let entries16 = read_u16_at(&tail, eocd_index + 10);
-    let directory_size32 = read_u32_at(&tail, eocd_index + 12);
-    let directory_offset32 = read_u32_at(&tail, eocd_index + 16);
-    let (entries, directory_size, directory_offset) = if entries16 == u16::MAX
-        || directory_size32 == u32::MAX
-        || directory_offset32 == u32::MAX
-    {
-        if eocd_offset < 20 {
-            return Err(PakError::invalid(
-                "ZIP64 locator",
-                eocd_offset,
-                "ZIP64 locator is missing",
-            ));
-        }
-        reader.seek(SeekFrom::Start(eocd_offset - 20))?;
-        let mut locator = [0_u8; 20];
-        reader.read_exact(&mut locator)?;
-        if !locator.starts_with(b"PK\x06\x07") {
-            return Err(PakError::invalid(
-                "ZIP64 locator",
-                eocd_offset - 20,
-                "invalid ZIP64 locator signature",
-            ));
-        }
-        let zip64_offset = u64::from_le_bytes(locator[8..16].try_into().unwrap());
-        reader.seek(SeekFrom::Start(zip64_offset))?;
-        let mut record = [0_u8; 56];
-        reader.read_exact(&mut record)?;
-        if !record.starts_with(b"PK\x06\x06") {
-            return Err(PakError::invalid(
-                "ZIP64 end record",
-                zip64_offset,
-                "invalid ZIP64 end-of-central-directory signature",
-            ));
-        }
-        (
-            u64::from_le_bytes(record[32..40].try_into().unwrap()),
-            u64::from_le_bytes(record[40..48].try_into().unwrap()),
-            u64::from_le_bytes(record[48..56].try_into().unwrap()),
-        )
-    } else {
-        (
-            u64::from(entries16),
-            u64::from(directory_size32),
-            u64::from(directory_offset32),
-        )
-    };
-    flat::enforce_limit("ZIP entry count", entries, limits.max_entries as u64)?;
-    flat::enforce_limit(
-        "ZIP directory bytes",
-        directory_size,
-        limits.max_directory_bytes,
-    )?;
-    let directory_end =
-        directory_offset
-            .checked_add(directory_size)
-            .ok_or(PakError::IntegerOverflow {
-                context: "ZIP directory end",
-            })?;
-    if directory_end > archive_len {
-        return Err(PakError::invalid(
-            "ZIP directory",
-            directory_offset,
-            format!("directory ends at {directory_end}, archive contains {archive_len} bytes"),
-        ));
-    }
-    reader.seek(SeekFrom::Start(0))?;
-    Ok(())
-}
-
-fn read_u16_at(bytes: &[u8], offset: usize) -> u16 {
-    u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
-}
-
-fn read_u32_at(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes([
-        bytes[offset],
-        bytes[offset + 1],
-        bytes[offset + 2],
-        bytes[offset + 3],
-    ])
 }

@@ -1,7 +1,7 @@
 use std::io::Cursor;
 
 use pak_archive::{
-    CompatibilityMode, DecodeLimits, DecodeOptions, EncodeOptions, MetadataConversion, PakArchive,
+    CompatibilityMode, DecodeLimits, DecodeOptions, EncodeOptions, PakArchive,
     PakCompression::{None as Raw, Zlib},
     PakDirectoryLayout, PakEntry, PakFormat, PakFormatHint, PakReader, PakTimestamp, PakWriteEntry,
     PakWriter, ValidationMode, from_bytes, from_bytes_with_options, to_bytes,
@@ -40,17 +40,17 @@ fn index_and_owned_reads_use_the_second_length_not_the_header_or_size_order() {
     assert_eq!(reader.source_info().format, PakFormat::ps3(Zlib));
     assert_eq!(
         reader.source_info().directory_layout,
-        Some(PakDirectoryLayout::Ps3PerEntry)
+        PakDirectoryLayout::Ps3PerEntry
     );
     let a = reader.entry_info(0).unwrap();
     assert_eq!(
         (a.stored_size(), a.original_size(), a.flat_compression()),
-        (6, 6, Some(Raw))
+        (6, 6, Raw)
     );
     let b = reader.entry_info(1).unwrap();
     assert_eq!(
         (b.stored_size(), b.original_size(), b.flat_compression()),
-        (9, 1, Some(Zlib))
+        (9, 1, Zlib)
     );
     assert_eq!(reader.read_entry(1).unwrap(), b"q");
     let mut detached = reader.index_snapshot().attach(Cursor::new(MIXED)).unwrap();
@@ -83,8 +83,7 @@ fn edits_preserve_overrides_and_normalize_empty_files_to_raw() {
     pak.replace_entry_data(1, b"compressed").unwrap();
     pak.insert_entry(0, PakEntry::new("new", b"z")).unwrap();
     pak.push_entry(PakEntry::new("empty", [])).unwrap();
-    pak.set_format(PakFormat::ps3(Raw), MetadataConversion::RejectLossy)
-        .unwrap();
+    pak.set_format(PakFormat::ps3(Raw));
     assert_eq!(pak.entry_flat_compression(0), Some(Raw));
     assert_eq!(pak.entry_flat_compression(2), Some(Zlib));
     pak.set_entry_ps3_compression(0, Some(Zlib)).unwrap();
@@ -237,16 +236,14 @@ fn converting_away_uses_uniform_flat_compression_without_losing_ps3_settings() {
         PakFormat::pc(Zlib),
         PakFormat::plain(Raw),
     ] {
-        pak.set_format(format, MetadataConversion::RejectLossy)
-            .unwrap();
+        pak.set_format(format);
         assert!(pak.set_entry_ps3_compression(1, Some(Raw)).is_err());
         let other = from_bytes(&to_bytes(&pak).unwrap()).unwrap();
         assert_eq!(other.options().format, format);
         assert_eq!(other.entries()[0].data(), &MIXED[56..62]);
         assert_eq!(other.entries()[1].data(), b"q");
     }
-    pak.set_format(PakFormat::ps3(Zlib), MetadataConversion::RejectLossy)
-        .unwrap();
+    pak.set_format(PakFormat::ps3(Zlib));
     assert_eq!(pak.entry_flat_compression(0), Some(Raw));
     assert_eq!(pak.entry_flat_compression(1), Some(Zlib));
 }

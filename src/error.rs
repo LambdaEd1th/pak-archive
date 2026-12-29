@@ -12,10 +12,6 @@ pub enum PakError {
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
 
-    #[cfg(feature = "tv")]
-    #[error("TV/ZIP container error: {0}")]
-    Zip(#[from] zip::result::ZipError),
-
     #[error("invalid PAK magic {found:02X?}")]
     InvalidMagic { found: [u8; 4] },
 
@@ -79,12 +75,6 @@ pub enum PakError {
 
     #[error("PAK writing was cancelled")]
     Cancelled,
-
-    #[error("ZIP entry {entry} is encrypted and is not supported")]
-    EncryptedZipEntry { entry: usize },
-
-    #[error("TV/ZIP support is disabled; enable the `tv` feature")]
-    TvFeatureDisabled,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
